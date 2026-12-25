@@ -1,0 +1,107 @@
+// Tess.Thread 纯逻辑层单元测试（仓库根目录运行：tessc test tests/thread_logic_test.tess）
+// 直接导入纯逻辑层源码，不依赖平台后端与插件清单。
+
+import "../src/thread/thread.tess" as pure;
+
+test "error messages and kinds" {
+    let inv = pure::invalid_argument_message("bad handle");
+    assert(inv == "invalid argument: bad handle", "invalid argument message");
+    assert(pure::is_invalid_argument(inv), "is_invalid_argument true");
+    assert(!pure::is_closed(inv), "is_closed false for invalid argument");
+    assert(pure::is_error_kind(inv, "invalid argument"), "generic kind match");
+
+    let closed = pure::closed_message("mutex");
+    assert(closed == "closed: mutex is closed", "closed message");
+    assert(pure::is_closed(closed), "is_closed true");
+
+    let to = pure::timeout_message("thread did not exit within 10 ms");
+    assert(pure::is_timeout(to), "is_timeout true");
+
+    let oom = pure::out_of_memory_message("control block allocation failed");
+    assert(pure::is_out_of_memory(oom), "is_out_of_memory true");
+
+    let dl = pure::deadlock_message("pthread_mutex_lock failed");
+    assert(pure::is_deadlock(dl), "is_deadlock true");
+
+    let wf = pure::wait_failed_message("unexpected wait result");
+    assert(pure::is_wait_failed(wf), "is_wait_failed true");
+
+    let ne = pure::native_error_message("WaitForSingleObject failed (win32 error 6)");
+    assert(pure::is_native_error(ne), "is_native_error true");
+
+    let nf = pure::not_found_message("symbol Sleep not found in kernel32.dll");
+    assert(pure::is_not_found(nf), "is_not_found true");
+
+    let pd = pure::permission_denied_message("CloseHandle failed (win32 error 5)");
+    assert(pure::is_permission_denied(pd), "is_permission_denied true");
+
+    let up = pure::unsupported_platform_message("win32 backend on linux");
+    assert(pure::is_unsupported_platform(up), "is_unsupported_platform true");
+
+    let custom = pure::error_message("custom", "detail");
+    assert(custom == "custom: detail", "custom error message");
+    assert(!pure::is_timeout(custom), "custom is not timeout");
+    assert(!pure::is_error_kind(custom, "cust"), "kind match requires colon space boundary");
+}
+
+test "wait outcome codes" {
+    assert(pure::WAIT_SIGNALED == 0, "signaled code");
+    assert(pure::WAIT_TIMEOUT == 1, "timeout code");
+    assert(pure::WAIT_ERROR == 2, "error code");
+
+    assert(pure::wait_outcome_text(0) == "signaled", "text signaled");
+    assert(pure::wait_outcome_text(1) == "timeout", "text timeout");
+    assert(pure::wait_outcome_text(2) == "error", "text error");
+    assert(pure::wait_outcome_text(9) == "unknown", "text unknown");
+
+    assert(pure::wait_outcome_is_signaled(0), "is signaled");
+    assert(!pure::wait_outcome_is_signaled(1), "not signaled on timeout");
+    assert(pure::wait_outcome_is_timeout(1), "is timeout");
+    assert(!pure::wait_outcome_is_timeout(0), "not timeout on signaled");
+}
+
+test "timeout conventions" {
+    assert(pure::timeout_is_infinite(-1), "negative is infinite");
+    assert(!pure::timeout_is_infinite(0), "zero is poll");
+    assert(!pure::timeout_is_infinite(100), "positive is finite");
+}
+
+test "utf8 string and bytes round trip" {
+    let text = "tess thread 多线程";
+    let bytes = pure::string_to_bytes(text);
+    assert(bytes.len() > 10, "utf8 byte length");
+    let decoded = pure::bytes_to_string(bytes);
+    assert(decoded == text, "utf8 round trip");
+
+    let only_bytes: [UInt8] = [65u8, 66u8, 67u8];
+    assert(pure::bytes_to_string(only_bytes) == "ABC", "ascii decode");
+
+    let invalid: [UInt8] = [0xFFu8, 65u8];
+    let replaced = pure::bytes_to_string(invalid);
+    assert(replaced.len() == 4, "invalid byte replaced with 3-byte U+FFFD plus ascii");
+    let replaced_bytes = pure::string_to_bytes(replaced);
+    assert(replaced_bytes[3] == 65u8, "trailing ascii preserved");
+}
+
+test "control block layout constants" {
+    let magic: Int = pure::CB_MAGIC;
+    let size: Int = pure::CB_SIZE;
+    let storage_off: Int = pure::CB_OFF_STORAGE;
+    let closed_off: Int = pure::CB_OFF_CLOSED;
+    let state_off: Int = pure::THREAD_OFF_STATE;
+    let kind_thread: Int = pure::KIND_THREAD;
+    let kind_mutex: Int = pure::KIND_MUTEX;
+    let atomic_mutex_off: Int = pure::ATOMIC_OFF_MUTEX;
+    let event_cond_off: Int = pure::EVENT_OFF_COND;
+    let event_mutex_off: Int = pure::EVENT_OFF_MUTEX;
+    let state_started: Int = pure::THREAD_STATE_STARTED;
+    let state_detached: Int = pure::THREAD_STATE_DETACHED;
+    assert(magic == 0x54485244, "magic");
+    assert(size >= storage_off + 104, "storage fits in block");
+    assert(state_off + 8 <= size, "thread state fits in block");
+    assert(closed_off < storage_off, "header offsets before storage");
+    assert(kind_thread != kind_mutex, "distinct kinds");
+    assert(atomic_mutex_off >= 8, "atomic mutex after value");
+    assert(event_cond_off >= event_mutex_off + 40, "event cond after mutex storage");
+    assert(state_started != state_detached, "distinct thread states");
+}

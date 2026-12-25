@@ -1,0 +1,964 @@
+// Tess.Thread — Linux x86-64 后端（libc.so.6 / glibc pthread）
+//
+// 与 win.tess 保持完全一致的公开 API。
+// 同步对象函数接收「原生存储指针」（storage = 控制块 + CB_OFF_STORAGE）：
+// - 互斥锁：pthread_mutex_t（40 字节，存储偏移 0）
+// - 条件变量：pthread_cond_t（48 字节，存储偏移 0）
+// - 读写锁：pthread_rwlock_t（56 字节，存储偏移 0）
+// - 信号量：sem_t（32 字节，存储偏移 0）
+// - 事件：内联 pthread_mutex_t + pthread_cond_t + manual/state（存储偏移见 EVENT_OFF_*）
+// 线程对象函数接收「控制块指针」（使用 THREAD_OFF_* 绝对偏移）。
+// 注意：本后端按 Linux x86-64 / glibc 2.34+ 编写（pthread_* 与 sem_* 位于 libc.so.6），
+// 需要在 Linux x86-64 宿主上实测；需要 pthread_timedjoin_np（glibc 扩展）。
+
+import "thread.tess" as pure;
+
+// ---- libc（Linux 默认 extern 库为 libc.so.6） ----
+extern fn malloc(size: Int) -> Int;
+extern fn free(pointer: Int) -> Unit;
+extern fn __errno_location() -> Int;
+extern fn strerror(code: Int) -> Int;
+extern fn clock_gettime(clock_id: Int, time_spec: Int) -> Int;
+extern fn nanosleep(request: Int, remain: Int) -> Int;
+extern fn sched_yield() -> Int;
+extern fn sysconf(name: Int) -> Int;
+
+extern fn pthread_create(thread: Int, attr: Int, start: Int, arg: Int) -> Int;
+extern fn pthread_join(thread: Int, retval: Int) -> Int;
+extern fn pthread_timedjoin_np(thread: Int, retval: Int, abstime: Int) -> Int;
+extern fn pthread_detach(thread: Int) -> Int;
+extern fn pthread_self() -> Int;
+
+extern fn pthread_mutex_init(mutex: Int, attr: Int) -> Int;
+extern fn pthread_mutex_destroy(mutex: Int) -> Int;
+extern fn pthread_mutex_lock(mutex: Int) -> Int;
+extern fn pthread_mutex_trylock(mutex: Int) -> Int;
+extern fn pthread_mutex_unlock(mutex: Int) -> Int;
+
+extern fn pthread_cond_init(cond: Int, attr: Int) -> Int;
+extern fn pthread_cond_destroy(cond: Int) -> Int;
+extern fn pthread_cond_wait(cond: Int, mutex: Int) -> Int;
+extern fn pthread_cond_timedwait(cond: Int, mutex: Int, abstime: Int) -> Int;
+extern fn pthread_cond_signal(cond: Int) -> Int;
+extern fn pthread_cond_broadcast(cond: Int) -> Int;
+
+extern fn pthread_rwlock_init(lock: Int, attr: Int) -> Int;
+extern fn pthread_rwlock_destroy(lock: Int) -> Int;
+extern fn pthread_rwlock_rdlock(lock: Int) -> Int;
+extern fn pthread_rwlock_tryrdlock(lock: Int) -> Int;
+extern fn pthread_rwlock_wrlock(lock: Int) -> Int;
+extern fn pthread_rwlock_trywrlock(lock: Int) -> Int;
+extern fn pthread_rwlock_unlock(lock: Int) -> Int;
+
+extern fn sem_init(sem: Int, shared: Int, value: Int) -> Int;
+extern fn sem_destroy(sem: Int) -> Int;
+extern fn sem_wait(sem: Int) -> Int;
+extern fn sem_trywait(sem: Int) -> Int;
+extern fn sem_timedwait(sem: Int, abstime: Int) -> Int;
+extern fn sem_post(sem: Int) -> Int;
+
+extern fn dlopen(filename: Int, flags: Int) -> Int;
+extern fn dlsym(handle: Int, symbol: Int) -> Int;
+extern fn dlerror() -> Int;
+
+// ---- 常量（Linux x86-64 / glibc） ----
+const EPERM: Int = 1;
+const EINTR: Int = 4;
+const EAGAIN: Int = 11;
+const ENOMEM: Int = 12;
+const EBUSY: Int = 16;
+const EINVAL: Int = 22;
+const EDEADLK: Int = 35;
+const ETIMEDOUT: Int = 110;
+
+const CLOCK_REALTIME: Int = 0;
+const CLOCK_MONOTONIC: Int = 1;
+const SC_NPROCESSORS_ONLN: Int = 84;
+const DLOPEN_FLAGS: Int = 0x101;
+const TIMESPEC_SIZE: Int = 16;
+const SEM_MAXIMUM_LIMIT: Int = 2147483647;
+
+// ---- 内部辅助 ----
+
+fn errno_value() -> Int {
+    var ptr: Int = 0;
+    unsafe {
+        ptr = __errno_location();
+    };
+    if (ptr == 0) {
+        return 0;
+    }
+    return pure::load_u32_at(ptr, 0);
+}
+
+fn posix_error(context: String, code: Int) -> String {
+    var text_ptr: Int = 0;
+    unsafe {
+        text_ptr = strerror(code);
+    };
+    let suffix = " (errno " + format("{}", code) + ": " + pure::cstr_to_string(text_ptr, 256) + ")";
+    if (code == EINVAL) {
+        return pure::invalid_argument_message(context + suffix);
+    }
+    if (code == ENOMEM || code == EAGAIN) {
+        return pure::out_of_memory_message(context + suffix);
+    }
+    if (code == EPERM) {
+        return pure::permission_denied_message(context + suffix);
+    }
+    if (code == EDEADLK) {
+        return pure::deadlock_message(context + suffix);
+    }
+    if (code == ETIMEDOUT) {
+        return pure::timeout_message(context + suffix);
+    }
+    return pure::native_error_message(context + suffix);
+}
+
+/// 以 CLOCK_REALTIME 当前时间 + delta_ms 构造 16 字节绝对时间（调用者 free_mem）。
+fn make_abstime(delta_ms: Int) -> Int {
+    let buffer = alloc_zero(TIMESPEC_SIZE);
+    if (buffer == 0) {
+        return 0;
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = clock_gettime(CLOCK_REALTIME, buffer);
+    };
+    if (rc != 0) {
+        free_mem(buffer);
+        return 0;
+    }
+    let sec = pure::load_i64_at(buffer, 0);
+    let nsec = pure::load_i64_at(buffer, 8);
+    let total_nsec = nsec + (delta_ms % 1000) * 1000000;
+    let extra_sec = total_nsec / 1000000000;
+    let rem_nsec = total_nsec % 1000000000;
+    pure::store_i64_at(buffer, 0, sec + delta_ms / 1000 + extra_sec);
+    pure::store_i64_at(buffer, 8, rem_nsec);
+    return buffer;
+}
+
+// ---- 元数据 ----
+
+/// 当前后端平台标识。
+pub fn current_platform() -> String {
+    return "posix-x64";
+}
+
+/// 当前后端是否受支持。
+pub fn is_platform_supported() -> Bool {
+    return true;
+}
+
+// ---- 原生内存与线程工具 ----
+
+/// 分配清零的原生内存（malloc + memset）。
+pub fn alloc_zero(size: Int) -> Int {
+    if (size <= 0) {
+        return 0;
+    }
+    var ptr: Int = 0;
+    unsafe {
+        ptr = malloc(size);
+    };
+    if (ptr != 0) {
+        unsafe {
+            memset(ptr, 0, size);
+        };
+    }
+    return ptr;
+}
+
+/// 释放原生内存。
+pub fn free_mem(ptr: Int) -> Unit {
+    if (ptr == 0) {
+        return;
+    }
+    unsafe {
+        free(ptr);
+    };
+    return;
+}
+
+/// 睡眠指定毫秒（负数返回 invalid argument）。
+pub fn sleep_ms(milliseconds: Int) -> Result<Unit, Error> {
+    if (milliseconds < 0) {
+        return err(Error::new(pure::invalid_argument_message("sleep duration must be non-negative")));
+    }
+    let request = alloc_zero(TIMESPEC_SIZE);
+    if (request == 0) {
+        return err(Error::new(pure::out_of_memory_message("timespec allocation failed")));
+    }
+    pure::store_i64_at(request, 0, milliseconds / 1000);
+    pure::store_i64_at(request, 8, (milliseconds % 1000) * 1000000);
+    while (true) {
+        var rc: Int = 0;
+        unsafe {
+            rc = nanosleep(request, 0);
+        };
+        if (rc == 0) {
+            break;
+        }
+        let code = errno_value();
+        if (code == EINTR) {
+            continue;
+        }
+        free_mem(request);
+        return err(Error::new(posix_error("nanosleep failed", code)));
+    }
+    free_mem(request);
+    return ok(());
+}
+
+/// 让出当前时间片。
+pub fn yield_now() -> Unit {
+    unsafe {
+        sched_yield();
+    };
+    return;
+}
+
+/// 当前线程 id（glibc pthread_t 值与 pthread_self() 一致）。
+pub fn current_thread_id() -> Int {
+    var id: Int = 0;
+    unsafe {
+        id = pthread_self();
+    };
+    return id;
+}
+
+/// 在线逻辑处理器数量（至少 1）。
+pub fn hardware_concurrency() -> Int {
+    var count: Int = 0;
+    unsafe {
+        count = sysconf(SC_NPROCESSORS_ONLN);
+    };
+    if (count <= 0) {
+        return 1;
+    }
+    return count;
+}
+
+/// 单调时钟毫秒数（CLOCK_MONOTONIC）。
+pub fn tick_ms() -> Int {
+    let buffer = alloc_zero(TIMESPEC_SIZE);
+    if (buffer == 0) {
+        return 0;
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = clock_gettime(CLOCK_MONOTONIC, buffer);
+    };
+    let sec = pure::load_i64_at(buffer, 0);
+    let nsec = pure::load_i64_at(buffer, 8);
+    free_mem(buffer);
+    if (rc != 0) {
+        return 0;
+    }
+    return sec * 1000 + nsec / 1000000;
+}
+
+/// 解析原生符号地址（线程入口 / 动态调用互操作）。
+/// `library_name` 为空时在全局符号作用域（RTLD_DEFAULT）查找；命名库经 dlopen 保持加载。
+pub fn symbol_address(library_name: String, symbol_name: String) -> Result<Int, Error> {
+    if (symbol_name.len() == 0) {
+        return err(Error::new(pure::invalid_argument_message("symbol name must not be empty")));
+    }
+    let sym_buf = alloc_zero(symbol_name.len() + 1);
+    if (sym_buf == 0) {
+        return err(Error::new(pure::out_of_memory_message("symbol name buffer allocation failed")));
+    }
+    pure::write_cstr(sym_buf, symbol_name);
+    var handle: Int = 0;
+    var clear_ptr: Int = 0;
+    unsafe {
+        clear_ptr = dlerror();
+    };
+    if (library_name.len() > 0) {
+        let lib_buf = alloc_zero(library_name.len() + 1);
+        if (lib_buf == 0) {
+            free_mem(sym_buf);
+            return err(Error::new(pure::out_of_memory_message("library name buffer allocation failed")));
+        }
+        pure::write_cstr(lib_buf, library_name);
+        unsafe {
+            handle = dlopen(lib_buf, DLOPEN_FLAGS);
+        };
+        free_mem(lib_buf);
+        if (handle == 0) {
+            var msg_ptr: Int = 0;
+            unsafe {
+                msg_ptr = dlerror();
+            };
+            var detail = "library not found: " + library_name;
+            if (msg_ptr != 0) {
+                detail = detail + " (" + pure::cstr_to_string(msg_ptr, 512) + ")";
+            }
+            free_mem(sym_buf);
+            return err(Error::new(pure::not_found_message(detail)));
+        }
+    }
+    var address: Int = 0;
+    unsafe {
+        address = dlsym(handle, sym_buf);
+    };
+    free_mem(sym_buf);
+    if (address == 0) {
+        var msg_ptr: Int = 0;
+        unsafe {
+            msg_ptr = dlerror();
+        };
+        var detail = "symbol not found: " + symbol_name;
+        if (msg_ptr != 0) {
+            detail = detail + " (" + pure::cstr_to_string(msg_ptr, 512) + ")";
+        }
+        return err(Error::new(pure::not_found_message(detail)));
+    }
+    return ok(address);
+}
+
+// ---- 互斥锁（pthread_mutex_t） ----
+
+pub fn mutex_init(storage: Int) -> Result<Unit, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_mutex_init(storage, 0);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_mutex_init failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn mutex_lock(storage: Int) -> Result<Unit, Error> {
+    while (true) {
+        var rc: Int = 0;
+        unsafe {
+            rc = pthread_mutex_lock(storage);
+        };
+        if (rc == 0) {
+            return ok(());
+        }
+        if (rc == EINTR) {
+            continue;
+        }
+        return err(Error::new(posix_error("pthread_mutex_lock failed", rc)));
+    }
+    return err(Error::new(pure::wait_failed_message("pthread_mutex_lock did not return")));
+}
+
+pub fn mutex_try_lock(storage: Int) -> Result<Bool, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_mutex_trylock(storage);
+    };
+    if (rc == 0) {
+        return ok(true);
+    }
+    if (rc == EBUSY) {
+        return ok(false);
+    }
+    return err(Error::new(posix_error("pthread_mutex_trylock failed", rc)));
+}
+
+pub fn mutex_unlock(storage: Int) -> Result<Unit, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_mutex_unlock(storage);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_mutex_unlock failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn mutex_destroy(storage: Int) -> Unit {
+    unsafe {
+        pthread_mutex_destroy(storage);
+    };
+    return;
+}
+
+// ---- 条件变量（pthread_cond_t） ----
+
+pub fn cond_init(storage: Int) -> Result<Unit, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_cond_init(storage, 0);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_cond_init failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn cond_wait(cond_storage: Int, mutex_storage: Int) -> Result<Unit, Error> {
+    while (true) {
+        var rc: Int = 0;
+        unsafe {
+            rc = pthread_cond_wait(cond_storage, mutex_storage);
+        };
+        if (rc == 0) {
+            return ok(());
+        }
+        if (rc == EINTR) {
+            continue;
+        }
+        return err(Error::new(posix_error("pthread_cond_wait failed", rc)));
+    }
+    return err(Error::new(pure::wait_failed_message("pthread_cond_wait did not return")));
+}
+
+pub fn cond_wait_timeout(cond_storage: Int, mutex_storage: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    if (timeout_ms < 0) {
+        cond_wait(cond_storage, mutex_storage)?;
+        return ok(true);
+    }
+    let ts = make_abstime(timeout_ms);
+    if (ts == 0) {
+        return err(Error::new(pure::out_of_memory_message("timespec allocation failed")));
+    }
+    while (true) {
+        var rc: Int = 0;
+        unsafe {
+            rc = pthread_cond_timedwait(cond_storage, mutex_storage, ts);
+        };
+        if (rc == 0) {
+            free_mem(ts);
+            return ok(true);
+        }
+        if (rc == ETIMEDOUT) {
+            free_mem(ts);
+            return ok(false);
+        }
+        if (rc == EINTR) {
+            continue;
+        }
+        free_mem(ts);
+        return err(Error::new(posix_error("pthread_cond_timedwait failed", rc)));
+    }
+    free_mem(ts);
+    return err(Error::new(pure::wait_failed_message("pthread_cond_timedwait did not return")));
+}
+
+pub fn cond_signal(storage: Int) -> Result<Unit, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_cond_signal(storage);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_cond_signal failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn cond_broadcast(storage: Int) -> Result<Unit, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_cond_broadcast(storage);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_cond_broadcast failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn cond_destroy(storage: Int) -> Unit {
+    unsafe {
+        pthread_cond_destroy(storage);
+    };
+    return;
+}
+
+// ---- 读写锁（pthread_rwlock_t） ----
+
+pub fn rwlock_init(storage: Int) -> Result<Unit, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_rwlock_init(storage, 0);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_rwlock_init failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn rwlock_lock_shared(storage: Int) -> Result<Unit, Error> {
+    while (true) {
+        var rc: Int = 0;
+        unsafe {
+            rc = pthread_rwlock_rdlock(storage);
+        };
+        if (rc == 0) {
+            return ok(());
+        }
+        if (rc == EINTR) {
+            continue;
+        }
+        return err(Error::new(posix_error("pthread_rwlock_rdlock failed", rc)));
+    }
+    return err(Error::new(pure::wait_failed_message("pthread_rwlock_rdlock did not return")));
+}
+
+pub fn rwlock_try_lock_shared(storage: Int) -> Result<Bool, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_rwlock_tryrdlock(storage);
+    };
+    if (rc == 0) {
+        return ok(true);
+    }
+    if (rc == EBUSY) {
+        return ok(false);
+    }
+    return err(Error::new(posix_error("pthread_rwlock_tryrdlock failed", rc)));
+}
+
+pub fn rwlock_unlock_shared(storage: Int) -> Result<Unit, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_rwlock_unlock(storage);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_rwlock_unlock failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn rwlock_lock_exclusive(storage: Int) -> Result<Unit, Error> {
+    while (true) {
+        var rc: Int = 0;
+        unsafe {
+            rc = pthread_rwlock_wrlock(storage);
+        };
+        if (rc == 0) {
+            return ok(());
+        }
+        if (rc == EINTR) {
+            continue;
+        }
+        return err(Error::new(posix_error("pthread_rwlock_wrlock failed", rc)));
+    }
+    return err(Error::new(pure::wait_failed_message("pthread_rwlock_wrlock did not return")));
+}
+
+pub fn rwlock_try_lock_exclusive(storage: Int) -> Result<Bool, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_rwlock_trywrlock(storage);
+    };
+    if (rc == 0) {
+        return ok(true);
+    }
+    if (rc == EBUSY) {
+        return ok(false);
+    }
+    return err(Error::new(posix_error("pthread_rwlock_trywrlock failed", rc)));
+}
+
+pub fn rwlock_unlock_exclusive(storage: Int) -> Result<Unit, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_rwlock_unlock(storage);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_rwlock_unlock failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn rwlock_destroy(storage: Int) -> Unit {
+    unsafe {
+        pthread_rwlock_destroy(storage);
+    };
+    return;
+}
+
+// ---- 信号量（sem_t） ----
+
+pub fn semaphore_storage_init(storage: Int, initial: Int, maximum: Int) -> Result<Unit, Error> {
+    if (maximum <= 0 || maximum > SEM_MAXIMUM_LIMIT || initial < 0 || initial > maximum) {
+        return err(Error::new(pure::invalid_argument_message("semaphore requires 0 <= initial <= maximum <= 2147483647 and maximum > 0")));
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = sem_init(storage, 0, initial);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("sem_init failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn semaphore_storage_wait(storage: Int) -> Result<Unit, Error> {
+    while (true) {
+        var rc: Int = 0;
+        unsafe {
+            rc = sem_wait(storage);
+        };
+        if (rc == 0) {
+            return ok(());
+        }
+        if (errno_value() == EINTR) {
+            continue;
+        }
+        return err(Error::new(posix_error("sem_wait failed", errno_value())));
+    }
+    return err(Error::new(pure::wait_failed_message("sem_wait did not return")));
+}
+
+pub fn semaphore_storage_try_wait(storage: Int) -> Result<Bool, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = sem_trywait(storage);
+    };
+    if (rc == 0) {
+        return ok(true);
+    }
+    if (errno_value() == EAGAIN) {
+        return ok(false);
+    }
+    return err(Error::new(posix_error("sem_trywait failed", errno_value())));
+}
+
+pub fn semaphore_storage_wait_timeout(storage: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    if (timeout_ms < 0) {
+        semaphore_storage_wait(storage)?;
+        return ok(true);
+    }
+    let ts = make_abstime(timeout_ms);
+    if (ts == 0) {
+        return err(Error::new(pure::out_of_memory_message("timespec allocation failed")));
+    }
+    while (true) {
+        var rc: Int = 0;
+        unsafe {
+            rc = sem_timedwait(storage, ts);
+        };
+        if (rc == 0) {
+            free_mem(ts);
+            return ok(true);
+        }
+        if (errno_value() == ETIMEDOUT) {
+            free_mem(ts);
+            return ok(false);
+        }
+        if (errno_value() == EINTR) {
+            continue;
+        }
+        let code = errno_value();
+        free_mem(ts);
+        return err(Error::new(posix_error("sem_timedwait failed", code)));
+    }
+    free_mem(ts);
+    return err(Error::new(pure::wait_failed_message("sem_timedwait did not return")));
+}
+
+pub fn semaphore_storage_post(storage: Int) -> Result<Unit, Error> {
+    var rc: Int = 0;
+    unsafe {
+        rc = sem_post(storage);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("sem_post failed", errno_value())));
+    }
+    return ok(());
+}
+
+pub fn semaphore_storage_destroy(storage: Int) -> Unit {
+    unsafe {
+        sem_destroy(storage);
+    };
+    return;
+}
+
+// ---- 事件（内联 pthread_mutex_t + pthread_cond_t + manual/state） ----
+
+pub fn event_init(storage: Int, manual_reset: Bool, initial_state: Bool) -> Result<Unit, Error> {
+    var manual: Int = 0;
+    if (manual_reset) {
+        manual = 1;
+    }
+    var initial: Int = 0;
+    if (initial_state) {
+        initial = 1;
+    }
+    pure::store_i64_at(storage, pure::EVENT_OFF_MANUAL, manual);
+    pure::store_i64_at(storage, pure::EVENT_OFF_STATE, initial);
+    let mutex_ptr = storage + pure::EVENT_OFF_MUTEX;
+    let cond_ptr = storage + pure::EVENT_OFF_COND;
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_mutex_init(mutex_ptr, 0);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_mutex_init failed", rc)));
+    }
+    unsafe {
+        rc = pthread_cond_init(cond_ptr, 0);
+    };
+    if (rc != 0) {
+        unsafe {
+            pthread_mutex_destroy(mutex_ptr);
+        };
+        return err(Error::new(posix_error("pthread_cond_init failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn event_set(storage: Int) -> Result<Unit, Error> {
+    let mutex_ptr = storage + pure::EVENT_OFF_MUTEX;
+    let cond_ptr = storage + pure::EVENT_OFF_COND;
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_mutex_lock(mutex_ptr);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_mutex_lock failed", rc)));
+    }
+    pure::store_i64_at(storage, pure::EVENT_OFF_STATE, 1);
+    if (pure::load_i64_at(storage, pure::EVENT_OFF_MANUAL) != 0) {
+        unsafe {
+            rc = pthread_cond_broadcast(cond_ptr);
+        };
+    } else {
+        unsafe {
+            rc = pthread_cond_signal(cond_ptr);
+        };
+    }
+    unsafe {
+        pthread_mutex_unlock(mutex_ptr);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_cond wake failed", rc)));
+    }
+    return ok(());
+}
+
+pub fn event_reset(storage: Int) -> Result<Unit, Error> {
+    let mutex_ptr = storage + pure::EVENT_OFF_MUTEX;
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_mutex_lock(mutex_ptr);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_mutex_lock failed", rc)));
+    }
+    pure::store_i64_at(storage, pure::EVENT_OFF_STATE, 0);
+    unsafe {
+        pthread_mutex_unlock(mutex_ptr);
+    };
+    return ok(());
+}
+
+pub fn event_wait(storage: Int) -> Result<Unit, Error> {
+    let mutex_ptr = storage + pure::EVENT_OFF_MUTEX;
+    let cond_ptr = storage + pure::EVENT_OFF_COND;
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_mutex_lock(mutex_ptr);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_mutex_lock failed", rc)));
+    }
+    while (pure::load_i64_at(storage, pure::EVENT_OFF_STATE) == 0) {
+        unsafe {
+            rc = pthread_cond_wait(cond_ptr, mutex_ptr);
+        };
+        if (rc == 0) {
+            continue;
+        }
+        if (rc == EINTR) {
+            continue;
+        }
+        unsafe {
+            pthread_mutex_unlock(mutex_ptr);
+        };
+        return err(Error::new(posix_error("pthread_cond_wait failed", rc)));
+    }
+    if (pure::load_i64_at(storage, pure::EVENT_OFF_MANUAL) == 0) {
+        pure::store_i64_at(storage, pure::EVENT_OFF_STATE, 0);
+    }
+    unsafe {
+        pthread_mutex_unlock(mutex_ptr);
+    };
+    return ok(());
+}
+
+pub fn event_wait_timeout(storage: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    if (timeout_ms < 0) {
+        event_wait(storage)?;
+        return ok(true);
+    }
+    let ts = make_abstime(timeout_ms);
+    if (ts == 0) {
+        return err(Error::new(pure::out_of_memory_message("timespec allocation failed")));
+    }
+    let mutex_ptr = storage + pure::EVENT_OFF_MUTEX;
+    let cond_ptr = storage + pure::EVENT_OFF_COND;
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_mutex_lock(mutex_ptr);
+    };
+    if (rc != 0) {
+        free_mem(ts);
+        return err(Error::new(posix_error("pthread_mutex_lock failed", rc)));
+    }
+    while (pure::load_i64_at(storage, pure::EVENT_OFF_STATE) == 0) {
+        unsafe {
+            rc = pthread_cond_timedwait(cond_ptr, mutex_ptr, ts);
+        };
+        if (rc == 0) {
+            continue;
+        }
+        if (rc == ETIMEDOUT) {
+            break;
+        }
+        if (rc == EINTR) {
+            continue;
+        }
+        unsafe {
+            pthread_mutex_unlock(mutex_ptr);
+        };
+        free_mem(ts);
+        return err(Error::new(posix_error("pthread_cond_timedwait failed", rc)));
+    }
+    let signaled = pure::load_i64_at(storage, pure::EVENT_OFF_STATE) != 0;
+    if (signaled && pure::load_i64_at(storage, pure::EVENT_OFF_MANUAL) == 0) {
+        pure::store_i64_at(storage, pure::EVENT_OFF_STATE, 0);
+    }
+    unsafe {
+        pthread_mutex_unlock(mutex_ptr);
+    };
+    free_mem(ts);
+    return ok(signaled);
+}
+
+pub fn event_destroy(storage: Int) -> Unit {
+    let mutex_ptr = storage + pure::EVENT_OFF_MUTEX;
+    let cond_ptr = storage + pure::EVENT_OFF_COND;
+    unsafe {
+        pthread_cond_destroy(cond_ptr);
+        pthread_mutex_destroy(mutex_ptr);
+    };
+    return;
+}
+
+// ---- 线程（pthread） ----
+
+/// 以原生入口地址与参数创建线程，结果写入线程控制块。
+pub fn thread_spawn(block: Int, entry_addr: Int, param: Int) -> Result<Unit, Error> {
+    if (entry_addr == 0) {
+        return err(Error::new(pure::invalid_argument_message("thread entry address must be non-zero")));
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_create(block + pure::THREAD_OFF_HANDLE, 0, entry_addr, param);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_create failed", rc)));
+    }
+    pure::store_i64_at(block, pure::THREAD_OFF_STATE, pure::THREAD_STATE_STARTED);
+    return ok(());
+}
+
+/// 等待线程结束：返回等待结果码（0=已结束 / 1=超时），线程结束后记录退出码并标记 joined。
+pub fn thread_wait(block: Int, timeout_ms: Int) -> Result<Int, Error> {
+    let state = pure::load_i64_at(block, pure::THREAD_OFF_STATE);
+    if ((state & pure::THREAD_STATE_STARTED) == 0) {
+        return err(Error::new(pure::invalid_argument_message("thread is not started")));
+    }
+    if ((state & pure::THREAD_STATE_DETACHED) != 0) {
+        return err(Error::new(pure::invalid_argument_message("cannot wait on a detached thread")));
+    }
+    if ((state & pure::THREAD_STATE_JOINED) != 0) {
+        return ok(pure::WAIT_SIGNALED);
+    }
+    let tid = pure::load_i64_at(block, pure::THREAD_OFF_HANDLE);
+    if (tid == 0) {
+        return err(Error::new(pure::invalid_argument_message("thread handle is not available")));
+    }
+    if (timeout_ms < 0) {
+        while (true) {
+            var rc: Int = 0;
+            unsafe {
+                rc = pthread_join(tid, block + pure::THREAD_OFF_EXIT_CODE);
+            };
+            if (rc == 0) {
+                break;
+            }
+            if (rc == EINTR) {
+                continue;
+            }
+            return err(Error::new(posix_error("pthread_join failed", rc)));
+        }
+    } else {
+        let ts = make_abstime(timeout_ms);
+        if (ts == 0) {
+            return err(Error::new(pure::out_of_memory_message("timespec allocation failed")));
+        }
+        while (true) {
+            var rc: Int = 0;
+            unsafe {
+                rc = pthread_timedjoin_np(tid, block + pure::THREAD_OFF_EXIT_CODE, ts);
+            };
+            if (rc == 0) {
+                break;
+            }
+            if (rc == ETIMEDOUT) {
+                free_mem(ts);
+                return ok(pure::WAIT_TIMEOUT);
+            }
+            if (rc == EINTR) {
+                continue;
+            }
+            free_mem(ts);
+            return err(Error::new(posix_error("pthread_timedjoin_np failed", rc)));
+        }
+        free_mem(ts);
+    }
+    pure::store_i64_at(block, pure::THREAD_OFF_STATE, state | pure::THREAD_STATE_JOINED);
+    return ok(pure::WAIT_SIGNALED);
+}
+
+/// 分离线程（不再可等待；线程退出后由系统回收）。
+pub fn thread_detach(block: Int) -> Result<Unit, Error> {
+    let state = pure::load_i64_at(block, pure::THREAD_OFF_STATE);
+    if ((state & pure::THREAD_STATE_STARTED) == 0) {
+        return err(Error::new(pure::invalid_argument_message("thread is not started")));
+    }
+    if ((state & pure::THREAD_STATE_JOINED) != 0) {
+        return err(Error::new(pure::invalid_argument_message("thread already joined")));
+    }
+    if ((state & pure::THREAD_STATE_DETACHED) != 0) {
+        return ok(());
+    }
+    let tid = pure::load_i64_at(block, pure::THREAD_OFF_HANDLE);
+    var rc: Int = 0;
+    unsafe {
+        rc = pthread_detach(tid);
+    };
+    if (rc != 0) {
+        return err(Error::new(posix_error("pthread_detach failed", rc)));
+    }
+    pure::store_i64_at(block, pure::THREAD_OFF_STATE, state | pure::THREAD_STATE_DETACHED);
+    return ok(());
+}
+
+/// 清理线程原生资源（未分离且未 join 的线程先 detach，避免资源泄漏）。
+pub fn thread_cleanup(block: Int) -> Unit {
+    let state = pure::load_i64_at(block, pure::THREAD_OFF_STATE);
+    let started = (state & pure::THREAD_STATE_STARTED) != 0;
+    let detached = (state & pure::THREAD_STATE_DETACHED) != 0;
+    let joined = (state & pure::THREAD_STATE_JOINED) != 0;
+    if (started && !detached && !joined) {
+        let tid = pure::load_i64_at(block, pure::THREAD_OFF_HANDLE);
+        if (tid != 0) {
+            unsafe {
+                pthread_detach(tid);
+            };
+        }
+    }
+    return;
+}

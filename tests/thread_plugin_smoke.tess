@@ -1,0 +1,315 @@
+// Tess.Thread L2 插件导出层冒烟校验（仓库根目录运行：tessc run tests/thread_plugin_smoke.tess）
+// 说明：tessc 的 `test` 命令不加载宿主插件清单，故以可执行校验程序形式提供。
+// 覆盖全部导出：元数据、错误判定、等待结果码、线程管理（含真实原生线程）、
+// 互斥锁、条件变量、读写锁、信号量、事件、原子对象与原生符号解析。
+// 借用只能出现在函数参数中，这里用小包装函数把值参数转成 &String 调用插件。
+
+import plugin::tess_thread;
+
+// ---- 结果解包与值参数包装 ----
+
+fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_bool(r: Result<Bool, Error>, ctx: String) -> Bool {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
+    match (r) {
+        case ok(_) => {
+            return;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_err_int(r: Result<Int, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn expect_err_bool(r: Result<Bool, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn expect_err_unit(r: Result<Unit, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn kind_match(message: String, kind: String) -> Bool {
+    return expect_bool(tess_thread::is_error_kind(&message, &kind), "is_error_kind");
+}
+
+fn is_invalid_argument(message: String) -> Bool {
+    return expect_bool(tess_thread::is_invalid_argument(&message), "is_invalid_argument");
+}
+
+fn is_closed(message: String) -> Bool {
+    return expect_bool(tess_thread::is_closed(&message), "is_closed");
+}
+
+fn is_timeout(message: String) -> Bool {
+    return expect_bool(tess_thread::is_timeout(&message), "is_timeout");
+}
+
+fn is_out_of_memory(message: String) -> Bool {
+    return expect_bool(tess_thread::is_out_of_memory(&message), "is_out_of_memory");
+}
+
+fn is_deadlock(message: String) -> Bool {
+    return expect_bool(tess_thread::is_deadlock(&message), "is_deadlock");
+}
+
+fn is_wait_failed(message: String) -> Bool {
+    return expect_bool(tess_thread::is_wait_failed(&message), "is_wait_failed");
+}
+
+fn is_native_error(message: String) -> Bool {
+    return expect_bool(tess_thread::is_native_error(&message), "is_native_error");
+}
+
+fn is_not_found(message: String) -> Bool {
+    return expect_bool(tess_thread::is_not_found(&message), "is_not_found");
+}
+
+fn is_permission_denied(message: String) -> Bool {
+    return expect_bool(tess_thread::is_permission_denied(&message), "is_permission_denied");
+}
+
+fn resolve_symbol(library: String, symbol: String) -> Result<Int, Error> {
+    return tess_thread::symbol_address(&library, &symbol);
+}
+
+// ---- 分项校验 ----
+
+fn check_metadata() -> Unit {
+    assert(expect_text(tess_thread::package_name(), "package_name") == "tess.thread", "package name");
+    assert(expect_text(tess_thread::package_version(), "package_version") == "0.1.0", "package version");
+    assert(expect_text(tess_thread::package_platform(), "package_platform") == "win-x64", "package platform");
+    return;
+}
+
+fn check_error_predicates() -> Unit {
+    assert(kind_match("invalid argument: bad handle", "invalid argument"), "is_error_kind true");
+    assert(!kind_match("invalid argument: bad handle", "closed"), "is_error_kind false");
+    assert(is_invalid_argument("invalid argument: bad handle"), "is_invalid_argument");
+    assert(is_closed("closed: mutex is closed"), "is_closed");
+    assert(is_timeout("timeout: wait expired"), "is_timeout");
+    assert(is_out_of_memory("out of memory: allocation failed"), "is_out_of_memory");
+    assert(is_deadlock("deadlock: self lock"), "is_deadlock");
+    assert(is_wait_failed("wait failed: still running"), "is_wait_failed");
+    assert(is_native_error("native error: code 5"), "is_native_error");
+    assert(is_not_found("not found: symbol X"), "is_not_found");
+    assert(is_permission_denied("permission denied: access"), "is_permission_denied");
+
+    let e = expect_err_unit(tess_thread::mutex_lock(0), "mutex_lock zero");
+    assert(is_closed(e), "real closed error matches is_closed");
+    let e2 = expect_err_unit(tess_thread::thread_sleep_ms(-1), "sleep negative");
+    assert(is_invalid_argument(e2), "real invalid argument matches is_invalid_argument");
+    let e3 = expect_err_int(resolve_symbol("kernel32.dll", "TessThreadNoSuchSymbol"), "missing symbol");
+    assert(is_not_found(e3), "real not found matches is_not_found");
+    return;
+}
+
+fn check_wait_outcomes() -> Unit {
+    assert(expect_text(tess_thread::wait_outcome_text(0), "text 0") == "signaled", "text signaled");
+    assert(expect_text(tess_thread::wait_outcome_text(1), "text 1") == "timeout", "text timeout");
+    assert(expect_text(tess_thread::wait_outcome_text(2), "text 2") == "error", "text error");
+    assert(expect_text(tess_thread::wait_outcome_text(5), "text 5") == "unknown", "text unknown");
+    assert(expect_bool(tess_thread::wait_outcome_is_signaled(0), "is_signaled"), "signaled predicate");
+    assert(expect_bool(tess_thread::wait_outcome_is_timeout(1), "is_timeout_code"), "timeout predicate");
+    assert(!expect_bool(tess_thread::wait_outcome_is_timeout(0), "not_timeout"), "not timeout predicate");
+    return;
+}
+
+fn check_thread_tools() -> Unit {
+    assert(expect_int(tess_thread::thread_current_id(), "current id") > 0, "thread id positive");
+    assert(expect_int(tess_thread::thread_hardware_concurrency(), "concurrency") >= 1, "concurrency");
+    let t1 = expect_int(tess_thread::thread_tick_ms(), "tick 1");
+    expect_unit(tess_thread::thread_sleep_ms(15), "sleep 15");
+    let t2 = expect_int(tess_thread::thread_tick_ms(), "tick 2");
+    assert(t2 >= t1, "monotonic tick");
+    expect_unit(tess_thread::thread_yield(), "yield");
+    let addr = expect_int(resolve_symbol("kernel32.dll", "Sleep"), "Sleep address");
+    assert(addr > 0, "symbol resolved");
+    return;
+}
+
+fn check_threads() -> Unit {
+    let sleep_addr = expect_int(resolve_symbol("kernel32.dll", "Sleep"), "Sleep address");
+    let th = expect_int(tess_thread::thread_spawn(sleep_addr, 100), "spawn");
+    let w0 = expect_int(tess_thread::thread_wait(th, 0), "wait poll");
+    assert(w0 == 1, "poll timeout while running");
+    let w1 = expect_int(tess_thread::thread_wait(th, 5000), "wait finish");
+    assert(w1 == 0, "wait signaled after finish");
+    let code = expect_int(tess_thread::thread_exit_code(th), "exit code");
+    assert(code >= 0, "exit code readable");
+    tess_thread::thread_close(th);
+
+    let tid_addr = expect_int(resolve_symbol("kernel32.dll", "GetCurrentThreadId"), "tid address");
+    let th2 = expect_int(tess_thread::thread_spawn(tid_addr, 0), "spawn tid");
+    let join_code = expect_int(tess_thread::thread_join(th2, 5000), "join");
+    assert(join_code > 0, "join returns thread id exit code");
+    tess_thread::thread_close(th2);
+
+    let th3 = expect_int(tess_thread::thread_spawn(sleep_addr, 40), "spawn detach");
+    expect_unit(tess_thread::thread_detach(th3), "detach");
+    tess_thread::thread_close(th3);
+    expect_unit(tess_thread::thread_sleep_ms(80), "let detached finish");
+    let e = expect_err_int(tess_thread::thread_wait(th3, 0), "wait closed");
+    assert(is_closed(e), "closed thread wait reports closed");
+    return;
+}
+
+fn check_mutex() -> Unit {
+    let m = expect_int(tess_thread::mutex_create(), "mutex_create");
+    expect_unit(tess_thread::mutex_lock(m), "mutex_lock");
+    expect_unit(tess_thread::mutex_unlock(m), "mutex_unlock");
+    assert(expect_bool(tess_thread::mutex_try_lock(m), "mutex_try_lock"), "try lock free mutex");
+    expect_unit(tess_thread::mutex_unlock(m), "mutex_unlock 2");
+    tess_thread::mutex_close(m);
+    let e = expect_err_unit(tess_thread::mutex_lock(m), "mutex_lock closed");
+    assert(is_closed(e), "closed mutex reports closed");
+    return;
+}
+
+fn check_condvar() -> Unit {
+    let m = expect_int(tess_thread::mutex_create(), "condvar mutex");
+    let c = expect_int(tess_thread::condvar_create(), "condvar_create");
+    expect_unit(tess_thread::mutex_lock(m), "condvar lock");
+    assert(!expect_bool(tess_thread::condvar_wait_timeout(c, m, 15), "condvar timed wait"), "condvar timeout");
+    expect_unit(tess_thread::condvar_signal(c), "condvar_signal");
+    expect_unit(tess_thread::condvar_broadcast(c), "condvar_broadcast");
+    expect_unit(tess_thread::mutex_unlock(m), "condvar unlock");
+    let e = expect_err_unit(tess_thread::condvar_wait(c, 0), "condvar_wait zero");
+    assert(is_closed(e), "condvar_wait zero mutex reports closed");
+    tess_thread::condvar_close(c);
+    tess_thread::mutex_close(m);
+    return;
+}
+
+fn check_rwlock() -> Unit {
+    let l = expect_int(tess_thread::rwlock_create(), "rwlock_create");
+    expect_unit(tess_thread::rwlock_lock_shared(l), "lock_shared");
+    expect_unit(tess_thread::rwlock_unlock_shared(l), "unlock_shared");
+    expect_unit(tess_thread::rwlock_lock_exclusive(l), "lock_exclusive");
+    expect_unit(tess_thread::rwlock_unlock_exclusive(l), "unlock_exclusive");
+    assert(expect_bool(tess_thread::rwlock_try_lock_shared(l), "try_shared"), "try shared");
+    expect_unit(tess_thread::rwlock_unlock_shared(l), "unlock_shared 2");
+    assert(expect_bool(tess_thread::rwlock_try_lock_exclusive(l), "try_exclusive"), "try exclusive");
+    expect_unit(tess_thread::rwlock_unlock_exclusive(l), "unlock_exclusive 2");
+    tess_thread::rwlock_close(l);
+    return;
+}
+
+fn check_semaphore() -> Unit {
+    let bad = expect_err_int(tess_thread::semaphore_create(3, 2), "bad semaphore");
+    assert(is_invalid_argument(bad), "bad semaphore invalid argument");
+    let s = expect_int(tess_thread::semaphore_create(2, 2), "semaphore_create");
+    assert(expect_bool(tess_thread::semaphore_try_wait(s), "try_wait"), "first try wait");
+    expect_unit(tess_thread::semaphore_wait(s), "wait second");
+    assert(!expect_bool(tess_thread::semaphore_try_wait(s), "try_wait empty"), "empty try wait");
+    assert(!expect_bool(tess_thread::semaphore_wait_timeout(s, 15), "wait_timeout empty"), "empty wait timeout");
+    expect_unit(tess_thread::semaphore_post(s), "post");
+    assert(expect_bool(tess_thread::semaphore_try_wait(s), "try_wait after post"), "acquired after post");
+    tess_thread::semaphore_close(s);
+    return;
+}
+
+fn check_event() -> Unit {
+    let manual = expect_int(tess_thread::event_create(true, false), "event manual");
+    assert(!expect_bool(tess_thread::event_wait_timeout(manual, 15), "manual initial"), "manual unsignaled");
+    expect_unit(tess_thread::event_set(manual), "event_set");
+    assert(expect_bool(tess_thread::event_wait_timeout(manual, 100), "manual signaled"), "manual signaled");
+    expect_unit(tess_thread::event_reset(manual), "event_reset");
+    assert(!expect_bool(tess_thread::event_wait_timeout(manual, 0), "manual reset"), "manual cleared");
+    tess_thread::event_close(manual);
+
+    let auto = expect_int(tess_thread::event_create(false, true), "event auto");
+    expect_unit(tess_thread::event_wait(auto), "event_wait auto");
+    assert(!expect_bool(tess_thread::event_wait_timeout(auto, 0), "auto consumed"), "auto consumed");
+    tess_thread::event_close(auto);
+    return;
+}
+
+fn check_atomic() -> Unit {
+    let a = expect_int(tess_thread::atomic_create(10), "atomic_create");
+    assert(expect_int(tess_thread::atomic_load(a), "atomic_load") == 10, "initial atomic value");
+    assert(expect_int(tess_thread::atomic_fetch_add(a, 5), "fetch_add") == 10, "fetch_add previous");
+    assert(expect_int(tess_thread::atomic_fetch_sub(a, 3), "fetch_sub") == 15, "fetch_sub previous");
+    assert(expect_int(tess_thread::atomic_exchange(a, 7), "exchange") == 12, "exchange previous");
+    assert(expect_int(tess_thread::atomic_compare_exchange(a, 7, 9), "cas ok") == 7, "cas success previous");
+    assert(expect_int(tess_thread::atomic_compare_exchange(a, 1, 2), "cas fail") == 9, "cas failure previous");
+    expect_unit(tess_thread::atomic_store(a, 42), "atomic_store");
+    assert(expect_int(tess_thread::atomic_load(a), "atomic_load 2") == 42, "stored value");
+    tess_thread::atomic_close(a);
+    return;
+}
+
+fn main() -> Result<Unit, Error> {
+    check_metadata();
+    check_error_predicates();
+    check_wait_outcomes();
+    check_thread_tools();
+    check_threads();
+    check_mutex();
+    check_condvar();
+    check_rwlock();
+    check_semaphore();
+    check_event();
+    check_atomic();
+    print("thread plugin smoke: ok\n");
+    return ok(());
+}

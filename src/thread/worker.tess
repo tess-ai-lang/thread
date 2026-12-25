@@ -1,0 +1,113 @@
+// Tess.Thread 线程管理封装层
+//
+// 原生线程生命周期（以原生入口地址 + 参数创建、等待、join、退出码、detach、关闭）、
+// 线程工具（sleep / yield / 当前线程 id / 并发度 / 单调时钟）与原生符号地址解析。
+// 安全边界：Tess 运行时为单线程模型（分配器无线程安全），工作线程上不得执行 Tess 代码；
+// 线程入口必须是原生函数地址（可用 symbol_address 解析）。
+
+import "thread.tess" as pure;
+import "handle.tess" as handle;
+import "win.tess" as backend;
+
+/// 以原生入口地址与参数创建线程，返回线程句柄。
+/// `entry_addr` 为原生函数地址（如 symbol_address 的返回值）；`param` 作为入口的唯一参数传入。
+pub fn thread_spawn(entry_addr: Int, param: Int) -> Result<Int, Error> {
+    if (entry_addr == 0) {
+        return err(Error::new(pure::invalid_argument_message("thread entry address must be non-zero")));
+    }
+    let block = handle::alloc_block(pure::KIND_THREAD)?;
+    match (backend::thread_spawn(block, entry_addr, param)) {
+        case ok(_) => {
+            return ok(block);
+        }
+        case err(e) => {
+            handle::release_block(block);
+            return err(e);
+        }
+    }
+}
+
+/// 等待线程结束：返回等待结果码（0=已结束 / 1=超时）；线程结束后记录退出码并标记 joined。
+pub fn thread_wait(thread_handle: Int, timeout_ms: Int) -> Result<Int, Error> {
+    let block = handle::validate(thread_handle, pure::KIND_THREAD, "thread")?;
+    return backend::thread_wait(block, timeout_ms);
+}
+
+/// join 线程并返回退出码：超时返回 timeout 错误；`timeout_ms < 0` 无限等待。
+pub fn thread_join(thread_handle: Int, timeout_ms: Int) -> Result<Int, Error> {
+    let block = handle::validate(thread_handle, pure::KIND_THREAD, "thread")?;
+    let outcome = backend::thread_wait(block, timeout_ms)?;
+    if (outcome == pure::WAIT_TIMEOUT) {
+        var detail = "thread did not exit";
+        if (timeout_ms >= 0) {
+            detail = "thread did not exit within " + format("{}", timeout_ms) + " ms";
+        }
+        return err(Error::new(pure::timeout_message(detail)));
+    }
+    if (outcome != pure::WAIT_SIGNALED) {
+        return err(Error::new(pure::wait_failed_message("unexpected wait outcome: " + format("{}", outcome))));
+    }
+    return ok(pure::load_i64_at(block, pure::THREAD_OFF_EXIT_CODE));
+}
+
+/// 读取已结束线程的退出码（需先 thread_join 或 thread_wait 成功返回 signaled）。
+pub fn thread_exit_code(thread_handle: Int) -> Result<Int, Error> {
+    let block = handle::validate(thread_handle, pure::KIND_THREAD, "thread")?;
+    let state = pure::load_i64_at(block, pure::THREAD_OFF_STATE);
+    if ((state & pure::THREAD_STATE_JOINED) == 0) {
+        return err(Error::new(pure::wait_failed_message("thread has not finished; call thread_join or thread_wait first")));
+    }
+    return ok(pure::load_i64_at(block, pure::THREAD_OFF_EXIT_CODE));
+}
+
+/// 分离线程（不再可等待，线程退出后由系统回收资源）。
+pub fn thread_detach(thread_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(thread_handle, pure::KIND_THREAD, "thread")?;
+    return backend::thread_detach(block);
+}
+
+/// 关闭线程句柄并释放控制块（幂等；不终止仍在运行的线程）。
+pub fn thread_close(thread_handle: Int) -> Unit {
+    match (handle::validate(thread_handle, pure::KIND_THREAD, "thread")) {
+        case ok(block) => {
+            backend::thread_cleanup(block);
+            handle::mark_closed(block);
+        }
+        case err(_) => {
+            return;
+        }
+    }
+    return;
+}
+
+/// 睡眠指定毫秒（负数返回 invalid argument）。
+pub fn sleep_ms(milliseconds: Int) -> Result<Unit, Error> {
+    return backend::sleep_ms(milliseconds);
+}
+
+/// 让出当前时间片。
+pub fn yield_now() -> Unit {
+    backend::yield_now();
+    return;
+}
+
+/// 当前线程 id。
+pub fn current_thread_id() -> Int {
+    return backend::current_thread_id();
+}
+
+/// 逻辑处理器数量（至少 1）。
+pub fn hardware_concurrency() -> Int {
+    return backend::hardware_concurrency();
+}
+
+/// 单调时钟毫秒数。
+pub fn tick_ms() -> Int {
+    return backend::tick_ms();
+}
+
+/// 解析原生符号地址（线程入口 / 动态调用互操作）。
+/// `library_name` 为空时查找主可执行模块（Windows）或全局符号作用域（POSIX）。
+pub fn symbol_address(library_name: String, symbol_name: String) -> Result<Int, Error> {
+    return backend::symbol_address(library_name, symbol_name);
+}

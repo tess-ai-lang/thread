@@ -1,0 +1,261 @@
+// Tess.Thread 封装层与 Windows 后端实测（仓库根目录运行：tessc test tests/thread_backend_test.tess）
+// 直接导入 sync.tess / worker.tess 源码（经 win.tess 后端），覆盖：
+// 互斥锁、条件变量、读写锁、信号量、事件、原子对象、线程工具、
+// 原生符号解析与真实原生线程（kernel32!Sleep / GetCurrentThreadId）的等待/join/detach/关闭。
+
+import "../src/thread/sync.tess" as sync;
+import "../src/thread/worker.tess" as worker;
+
+// ---- 结果解包辅助 ----
+
+fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_bool(r: Result<Bool, Error>, ctx: String) -> Bool {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
+    match (r) {
+        case ok(_) => {
+            return;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_err_int(r: Result<Int, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn expect_err_bool(r: Result<Bool, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+fn expect_err_unit(r: Result<Unit, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error, got ok", ctx));
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+    return "";
+}
+
+// ---- 测试 ----
+
+test "mutex lifecycle and closed handle detection" {
+    let m = expect_int(sync::mutex_create(), "mutex_create");
+    expect_unit(sync::mutex_lock(m), "mutex_lock");
+    expect_unit(sync::mutex_unlock(m), "mutex_unlock");
+    assert(expect_bool(sync::mutex_try_lock(m), "mutex_try_lock on free mutex"), "try_lock succeeds on free mutex");
+    expect_unit(sync::mutex_unlock(m), "mutex_unlock after try_lock");
+    sync::mutex_close(m);
+    sync::mutex_close(m);
+
+    let e1 = expect_err_unit(sync::mutex_lock(m), "mutex_lock after close");
+    assert(e1.starts_with("closed: "), "closed handle reports closed prefix");
+    let e2 = expect_err_unit(sync::mutex_lock(0), "mutex_lock zero handle");
+    assert(e2.starts_with("closed: "), "zero handle reports closed prefix");
+}
+
+test "handle kind mismatch is invalid argument" {
+    let m = expect_int(sync::mutex_create(), "mutex_create");
+    let c = expect_int(sync::condvar_create(), "condvar_create");
+    let e = expect_err_unit(sync::condvar_signal(m), "condvar_signal with mutex handle");
+    assert(e.starts_with("invalid argument: "), "kind mismatch reports invalid argument");
+    let e2 = expect_err_int(sync::atomic_load(m), "atomic_load with mutex handle");
+    assert(e2.starts_with("invalid argument: "), "kind mismatch on atomic");
+    sync::condvar_close(c);
+    sync::mutex_close(m);
+}
+
+test "condvar timed wait and signal" {
+    let m = expect_int(sync::mutex_create(), "mutex_create");
+    let c = expect_int(sync::condvar_create(), "condvar_create");
+    expect_unit(sync::mutex_lock(m), "mutex_lock");
+    let signaled = expect_bool(sync::condvar_wait_timeout(c, m, 15), "condvar_wait_timeout");
+    assert(!signaled, "condvar wait times out when not signaled");
+    expect_unit(sync::condvar_signal(c), "condvar_signal");
+    expect_unit(sync::condvar_broadcast(c), "condvar_broadcast");
+    expect_unit(sync::mutex_unlock(m), "mutex_unlock");
+    let e = expect_err_bool(sync::condvar_wait_timeout(c, 0, 0), "condvar zero mutex");
+    assert(e.starts_with("closed: "), "zero mutex handle closed");
+    sync::condvar_close(c);
+    sync::mutex_close(m);
+}
+
+test "rwlock shared and exclusive modes" {
+    let l = expect_int(sync::rwlock_create(), "rwlock_create");
+    expect_unit(sync::rwlock_lock_shared(l), "lock_shared");
+    expect_unit(sync::rwlock_unlock_shared(l), "unlock_shared");
+    expect_unit(sync::rwlock_lock_exclusive(l), "lock_exclusive");
+    expect_unit(sync::rwlock_unlock_exclusive(l), "unlock_exclusive");
+    assert(expect_bool(sync::rwlock_try_lock_shared(l), "try_lock_shared"), "try shared on free rwlock");
+    expect_unit(sync::rwlock_unlock_shared(l), "unlock_shared after try");
+    assert(expect_bool(sync::rwlock_try_lock_exclusive(l), "try_lock_exclusive"), "try exclusive on free rwlock");
+    expect_unit(sync::rwlock_unlock_exclusive(l), "unlock_exclusive after try");
+    sync::rwlock_close(l);
+}
+
+test "semaphore counting and timeout" {
+    let bad1 = expect_err_int(sync::semaphore_create(-1, 2), "negative initial");
+    assert(bad1.starts_with("invalid argument: "), "negative initial invalid");
+    let bad2 = expect_err_int(sync::semaphore_create(3, 2), "initial above maximum");
+    assert(bad2.starts_with("invalid argument: "), "initial above maximum invalid");
+    let bad3 = expect_err_int(sync::semaphore_create(0, 0), "zero maximum");
+    assert(bad3.starts_with("invalid argument: "), "zero maximum invalid");
+
+    let s = expect_int(sync::semaphore_create(2, 2), "semaphore_create");
+    assert(expect_bool(sync::semaphore_try_wait(s), "try_wait 1"), "first count acquired");
+    expect_unit(sync::semaphore_wait(s), "wait 2");
+    assert(!expect_bool(sync::semaphore_try_wait(s), "try_wait empty"), "empty semaphore not acquired");
+    assert(!expect_bool(sync::semaphore_wait_timeout(s, 15), "wait_timeout empty"), "wait timeout on empty semaphore");
+    expect_unit(sync::semaphore_post(s), "post");
+    assert(expect_bool(sync::semaphore_try_wait(s), "try_wait after post"), "acquired after post");
+    sync::semaphore_close(s);
+}
+
+test "event manual reset and auto reset" {
+    let manual = expect_int(sync::event_create(true, false), "event manual");
+    assert(!expect_bool(sync::event_wait_timeout(manual, 15), "manual initial"), "manual event initially unsignaled");
+    expect_unit(sync::event_set(manual), "manual set");
+    assert(expect_bool(sync::event_wait_timeout(manual, 100), "manual signaled"), "manual event signaled");
+    assert(expect_bool(sync::event_wait_timeout(manual, 0), "manual stays signaled"), "manual event stays signaled");
+    expect_unit(sync::event_reset(manual), "manual reset");
+    assert(!expect_bool(sync::event_wait_timeout(manual, 0), "manual cleared"), "manual event cleared by reset");
+    sync::event_close(manual);
+
+    let auto = expect_int(sync::event_create(false, true), "event auto");
+    assert(expect_bool(sync::event_wait_timeout(auto, 100), "auto initial"), "auto event initially signaled");
+    assert(!expect_bool(sync::event_wait_timeout(auto, 0), "auto consumed"), "auto event consumed by wait");
+    expect_unit(sync::event_set(auto), "auto set");
+    expect_unit(sync::event_wait(auto), "auto wait");
+    assert(!expect_bool(sync::event_wait_timeout(auto, 0), "auto consumed again"), "auto event consumed again");
+    sync::event_close(auto);
+}
+
+test "atomic object operations" {
+    let a = expect_int(sync::atomic_create(10), "atomic_create");
+    assert(expect_int(sync::atomic_load(a), "load 10") == 10, "initial value");
+    assert(expect_int(sync::atomic_fetch_add(a, 5), "fetch_add") == 10, "fetch_add returns previous");
+    assert(expect_int(sync::atomic_load(a), "load 15") == 15, "value after add");
+    assert(expect_int(sync::atomic_fetch_sub(a, 3), "fetch_sub") == 15, "fetch_sub returns previous");
+    assert(expect_int(sync::atomic_load(a), "load 12") == 12, "value after sub");
+    assert(expect_int(sync::atomic_exchange(a, 7), "exchange") == 12, "exchange returns previous");
+    assert(expect_int(sync::atomic_load(a), "load 7") == 7, "value after exchange");
+    assert(expect_int(sync::atomic_compare_exchange(a, 7, 9), "cas success") == 7, "cas success returns expected");
+    assert(expect_int(sync::atomic_load(a), "load 9") == 9, "value after cas success");
+    assert(expect_int(sync::atomic_compare_exchange(a, 1, 2), "cas failure") == 9, "cas failure returns current");
+    assert(expect_int(sync::atomic_load(a), "load 9 stable") == 9, "value unchanged after cas failure");
+    expect_unit(sync::atomic_store(a, 42), "store");
+    assert(expect_int(sync::atomic_load(a), "load 42") == 42, "value after store");
+    sync::atomic_close(a);
+    let e = expect_err_int(sync::atomic_load(a), "load after close");
+    assert(e.starts_with("closed: "), "atomic closed detection");
+}
+
+test "thread tools" {
+    assert(worker::current_thread_id() > 0, "current thread id positive");
+    assert(worker::hardware_concurrency() >= 1, "hardware concurrency at least one");
+    let t1 = worker::tick_ms();
+    expect_unit(worker::sleep_ms(20), "sleep_ms 20");
+    let t2 = worker::tick_ms();
+    assert(t2 >= t1, "monotonic tick");
+    worker::yield_now();
+    let e = expect_err_unit(worker::sleep_ms(-1), "sleep negative");
+    assert(e.starts_with("invalid argument: "), "negative sleep invalid");
+}
+
+test "symbol address resolution" {
+    let addr = expect_int(worker::symbol_address("kernel32.dll", "Sleep"), "Sleep address");
+    assert(addr > 0, "resolved Sleep address");
+    let e1 = expect_err_int(worker::symbol_address("kernel32.dll", "TessThreadNoSuchSymbol"), "missing symbol");
+    assert(e1.starts_with("not found: "), "missing symbol reports not found");
+    let e2 = expect_err_int(worker::symbol_address("tess_thread_no_such_lib.dll", "Sleep"), "missing library");
+    assert(e2.starts_with("not found: "), "missing library reports not found");
+    let e3 = expect_err_int(worker::symbol_address("kernel32.dll", ""), "empty symbol");
+    assert(e3.starts_with("invalid argument: "), "empty symbol invalid argument");
+    let e4 = expect_err_int(worker::symbol_address("", "TessThreadNoSuchSymbol"), "missing symbol in main module");
+    assert(e4.starts_with("not found: "), "missing symbol in main module reports not found");
+}
+
+test "native thread spawn wait join and exit code" {
+    let sleep_addr = expect_int(worker::symbol_address("kernel32.dll", "Sleep"), "Sleep address");
+    let e0 = expect_err_int(worker::thread_spawn(0, 0), "spawn zero entry");
+    assert(e0.starts_with("invalid argument: "), "zero entry address invalid");
+
+    let th = expect_int(worker::thread_spawn(sleep_addr, 120), "spawn sleeping thread");
+    let w0 = expect_int(worker::thread_wait(th, 0), "wait poll");
+    assert(w0 == 1, "running thread poll returns timeout");
+    let w1 = expect_int(worker::thread_wait(th, 20), "wait 20ms");
+    assert(w1 == 1, "sleeping thread wait returns timeout");
+    let w2 = expect_int(worker::thread_wait(th, 5000), "wait finish");
+    assert(w2 == 0, "thread finished returns signaled");
+    let code = expect_int(worker::thread_exit_code(th), "exit code");
+    assert(code >= 0, "exit code readable after completion");
+    let w3 = expect_int(worker::thread_wait(th, 0), "wait again");
+    assert(w3 == 0, "already joined thread returns signaled");
+    worker::thread_close(th);
+
+    let tid_addr = expect_int(worker::symbol_address("kernel32.dll", "GetCurrentThreadId"), "GetCurrentThreadId address");
+    let th2 = expect_int(worker::thread_spawn(tid_addr, 0), "spawn tid thread");
+    let join_code = expect_int(worker::thread_join(th2, 5000), "join tid thread");
+    assert(join_code > 0, "join returns thread id as exit code");
+    worker::thread_close(th2);
+}
+
+test "native thread detach and close while running" {
+    let sleep_addr = expect_int(worker::symbol_address("kernel32.dll", "Sleep"), "Sleep address");
+    let th = expect_int(worker::thread_spawn(sleep_addr, 120), "spawn for detach");
+    let e_code = expect_err_int(worker::thread_exit_code(th), "exit code before completion");
+    assert(e_code.starts_with("wait failed: "), "exit code before completion reports wait failed");
+    expect_unit(worker::thread_detach(th), "detach");
+    expect_unit(worker::thread_detach(th), "detach idempotent");
+    let e_wait = expect_err_int(worker::thread_wait(th, 0), "wait detached");
+    assert(e_wait.starts_with("invalid argument: "), "waiting detached thread invalid argument");
+    worker::thread_close(th);
+    let e_closed = expect_err_int(worker::thread_wait(th, 0), "wait closed");
+    assert(e_closed.starts_with("closed: "), "closed thread handle reports closed");
+
+    let th2 = expect_int(worker::thread_spawn(sleep_addr, 30), "spawn for close");
+    worker::thread_close(th2);
+    expect_unit(worker::sleep_ms(80), "let detached thread finish");
+    let e_closed2 = expect_err_int(worker::thread_join(th2, 0), "join closed");
+    assert(e_closed2.starts_with("closed: "), "join closed thread reports closed");
+}

@@ -1,0 +1,724 @@
+// Tess.Thread — Windows x86-64 后端（kernel32.dll）
+//
+// 与 posix.tess 保持完全一致的公开 API。
+// 同步对象函数接收「原生存储指针」（storage = 控制块 + CB_OFF_STORAGE）：
+// - 互斥锁：CRITICAL_SECTION（40 字节，存储偏移 0）
+// - 条件变量：CONDITION_VARIABLE（8 字节，存储偏移 0）
+// - 读写锁：SRWLOCK（8 字节，存储偏移 0）
+// - 信号量：HANDLE（8 字节，存储偏移 0）
+// - 事件：HANDLE（8 字节，存储偏移 0）
+// 线程对象函数接收「控制块指针」（使用 THREAD_OFF_* 绝对偏移）。
+// 注意：Tess 运行时为单线程模型，工作线程上不得执行 Tess 代码；线程入口只能是原生函数地址。
+
+import "thread.tess" as pure;
+
+// ---- kernel32（默认 extern 库） ----
+extern fn GetProcessHeap() -> Int;
+extern fn HeapAlloc(heap: Int, flags: Int, bytes: Int) -> Int;
+extern fn HeapFree(heap: Int, flags: Int, memory: Int) -> Int;
+extern fn GetLastError() -> Int;
+extern fn GetTickCount64() -> Int;
+extern fn GetCurrentThreadId() -> Int;
+extern fn Sleep(milliseconds: Int) -> Unit;
+extern fn SwitchToThread() -> Int;
+extern fn GetSystemInfo(info: Int) -> Unit;
+
+extern fn CreateThread(attr: Int, stack_size: Int, start: Int, param: Int, flags: Int, thread_id: Int) -> Int;
+extern fn WaitForSingleObject(handle: Int, timeout_ms: Int) -> Int;
+extern fn GetExitCodeThread(handle: Int, exit_code: Int) -> Int;
+extern fn CloseHandle(handle: Int) -> Int;
+
+extern fn InitializeCriticalSectionEx(cs: Int, spin_count: Int, flags: Int) -> Int;
+extern fn EnterCriticalSection(cs: Int) -> Unit;
+extern fn LeaveCriticalSection(cs: Int) -> Unit;
+extern fn TryEnterCriticalSection(cs: Int) -> Int;
+extern fn DeleteCriticalSection(cs: Int) -> Unit;
+
+extern fn InitializeConditionVariable(cond: Int) -> Unit;
+extern fn SleepConditionVariableCS(cond: Int, cs: Int, timeout_ms: Int) -> Int;
+extern fn WakeConditionVariable(cond: Int) -> Unit;
+extern fn WakeAllConditionVariable(cond: Int) -> Unit;
+
+extern fn InitializeSRWLock(lock: Int) -> Unit;
+extern fn AcquireSRWLockShared(lock: Int) -> Unit;
+extern fn ReleaseSRWLockShared(lock: Int) -> Unit;
+extern fn AcquireSRWLockExclusive(lock: Int) -> Unit;
+extern fn ReleaseSRWLockExclusive(lock: Int) -> Unit;
+extern fn TryAcquireSRWLockShared(lock: Int) -> Int;
+extern fn TryAcquireSRWLockExclusive(lock: Int) -> Int;
+
+extern fn CreateSemaphoreW(attr: Int, initial: Int, maximum: Int, name: Int) -> Int;
+extern fn ReleaseSemaphore(semaphore: Int, release_count: Int, previous_count: Int) -> Int;
+
+extern fn CreateEventW(attr: Int, manual_reset: Int, initial_state: Int, name: Int) -> Int;
+extern fn SetEvent(event: Int) -> Int;
+extern fn ResetEvent(event: Int) -> Int;
+
+extern fn GetModuleHandleA(module_name: Int) -> Int;
+extern fn LoadLibraryA(module_name: Int) -> Int;
+extern fn GetProcAddress(module: Int, symbol_name: Int) -> Int;
+
+// ---- 常量 ----
+const INFINITE: Int = 0xFFFFFFFF;
+const WAIT_OBJECT_0: Int = 0;
+const WAIT_TIMEOUT_OS: Int = 0x102;
+const WAIT_FAILED_OS: Int = 0xFFFFFFFF;
+const ERROR_TIMEOUT: Int = 1460;
+const ERROR_ACCESS_DENIED: Int = 5;
+const ERROR_NOT_ENOUGH_MEMORY: Int = 8;
+const ERROR_OUTOFMEMORY: Int = 14;
+const ERROR_INVALID_PARAMETER: Int = 87;
+const HEAP_ZERO_MEMORY: Int = 8;
+const SEM_MAXIMUM_LIMIT: Int = 2147483647;
+
+// ---- 内部辅助 ----
+
+fn map_win32_error(context: String, code: Int) -> String {
+    let suffix = " (win32 error " + format("{}", code) + ")";
+    if (code == ERROR_NOT_ENOUGH_MEMORY || code == ERROR_OUTOFMEMORY) {
+        return pure::out_of_memory_message(context + suffix);
+    }
+    if (code == ERROR_INVALID_PARAMETER) {
+        return pure::invalid_argument_message(context + suffix);
+    }
+    if (code == ERROR_ACCESS_DENIED) {
+        return pure::permission_denied_message(context + suffix);
+    }
+    return pure::native_error_message(context + suffix);
+}
+
+fn last_error_message(context: String) -> String {
+    var code: Int = 0;
+    unsafe {
+        code = GetLastError();
+    };
+    return map_win32_error(context, code & 0xFFFFFFFF);
+}
+
+fn wait_timeout_value(timeout_ms: Int) -> Int {
+    if (timeout_ms < 0) {
+        return INFINITE;
+    }
+    return timeout_ms;
+}
+
+// ---- 元数据 ----
+
+/// 当前后端平台标识。
+pub fn current_platform() -> String {
+    return "win-x64";
+}
+
+/// 当前后端是否受支持。
+pub fn is_platform_supported() -> Bool {
+    return true;
+}
+
+// ---- 原生内存与线程工具 ----
+
+/// 分配清零的原生内存（HeapAlloc + HEAP_ZERO_MEMORY）。
+pub fn alloc_zero(size: Int) -> Int {
+    if (size <= 0) {
+        return 0;
+    }
+    var heap: Int = 0;
+    var ptr: Int = 0;
+    unsafe {
+        heap = GetProcessHeap();
+        if (heap != 0) {
+            ptr = HeapAlloc(heap, HEAP_ZERO_MEMORY, size);
+        }
+    };
+    return ptr;
+}
+
+/// 释放原生内存。
+pub fn free_mem(ptr: Int) -> Unit {
+    if (ptr == 0) {
+        return;
+    }
+    var heap: Int = 0;
+    unsafe {
+        heap = GetProcessHeap();
+        if (heap != 0) {
+            HeapFree(heap, 0, ptr);
+        }
+    };
+    return;
+}
+
+/// 睡眠指定毫秒（负数返回 invalid argument）。
+pub fn sleep_ms(milliseconds: Int) -> Result<Unit, Error> {
+    if (milliseconds < 0) {
+        return err(Error::new(pure::invalid_argument_message("sleep duration must be non-negative")));
+    }
+    var value: Int = milliseconds;
+    unsafe {
+        Sleep(value);
+    };
+    return ok(());
+}
+
+/// 让出当前时间片。
+pub fn yield_now() -> Unit {
+    unsafe {
+        SwitchToThread();
+    };
+    return;
+}
+
+/// 当前线程 id（系统线程 id）。
+pub fn current_thread_id() -> Int {
+    var tid: Int = 0;
+    unsafe {
+        tid = GetCurrentThreadId();
+    };
+    return tid & 0xFFFFFFFF;
+}
+
+/// 逻辑处理器数量（至少 1）。
+pub fn hardware_concurrency() -> Int {
+    let buffer = alloc_zero(64);
+    if (buffer == 0) {
+        return 1;
+    }
+    unsafe {
+        GetSystemInfo(buffer);
+    };
+    let count = pure::load_u32_at(buffer, 32);
+    free_mem(buffer);
+    if (count <= 0) {
+        return 1;
+    }
+    return count;
+}
+
+/// 单调时钟毫秒数（系统启动以来）。
+pub fn tick_ms() -> Int {
+    var ticks: Int = 0;
+    unsafe {
+        ticks = GetTickCount64();
+    };
+    return ticks;
+}
+
+/// 解析原生符号地址（线程入口 / 动态调用互操作）。
+/// `library_name` 为空时查找主可执行模块；名称不合法或找不到返回 not found 错误。
+pub fn symbol_address(library_name: String, symbol_name: String) -> Result<Int, Error> {
+    if (symbol_name.len() == 0) {
+        return err(Error::new(pure::invalid_argument_message("symbol name must not be empty")));
+    }
+    let sym_buf = alloc_zero(symbol_name.len() + 1);
+    if (sym_buf == 0) {
+        return err(Error::new(pure::out_of_memory_message("symbol name buffer allocation failed")));
+    }
+    pure::write_cstr(sym_buf, symbol_name);
+    var module: Int = 0;
+    var lib_buf: Int = 0;
+    var scope = "main module";
+    if (library_name.len() == 0) {
+        unsafe {
+            module = GetModuleHandleA(0);
+        };
+    } else {
+        scope = library_name;
+        lib_buf = alloc_zero(library_name.len() + 1);
+        if (lib_buf == 0) {
+            free_mem(sym_buf);
+            return err(Error::new(pure::out_of_memory_message("library name buffer allocation failed")));
+        }
+        pure::write_cstr(lib_buf, library_name);
+        unsafe {
+            module = GetModuleHandleA(lib_buf);
+            if (module == 0) {
+                module = LoadLibraryA(lib_buf);
+            }
+        };
+    }
+    if (module == 0) {
+        free_mem(sym_buf);
+        if (lib_buf != 0) {
+            free_mem(lib_buf);
+        }
+        return err(Error::new(pure::not_found_message("library not found: " + scope)));
+    }
+    var address: Int = 0;
+    unsafe {
+        address = GetProcAddress(module, sym_buf);
+    };
+    free_mem(sym_buf);
+    if (lib_buf != 0) {
+        free_mem(lib_buf);
+    }
+    if (address == 0) {
+        return err(Error::new(pure::not_found_message("symbol " + symbol_name + " not found in " + scope)));
+    }
+    return ok(address);
+}
+
+// ---- 互斥锁（CRITICAL_SECTION） ----
+
+pub fn mutex_init(storage: Int) -> Result<Unit, Error> {
+    var ok_flag: Int = 0;
+    unsafe {
+        ok_flag = InitializeCriticalSectionEx(storage, 0, 0);
+    };
+    if ((ok_flag & 0xFF) == 0) {
+        return err(Error::new(last_error_message("InitializeCriticalSectionEx failed")));
+    }
+    return ok(());
+}
+
+pub fn mutex_lock(storage: Int) -> Result<Unit, Error> {
+    unsafe {
+        EnterCriticalSection(storage);
+    };
+    return ok(());
+}
+
+pub fn mutex_try_lock(storage: Int) -> Result<Bool, Error> {
+    var acquired: Int = 0;
+    unsafe {
+        acquired = TryEnterCriticalSection(storage);
+    };
+    return ok((acquired & 0xFF) != 0);
+}
+
+pub fn mutex_unlock(storage: Int) -> Result<Unit, Error> {
+    unsafe {
+        LeaveCriticalSection(storage);
+    };
+    return ok(());
+}
+
+pub fn mutex_destroy(storage: Int) -> Unit {
+    unsafe {
+        DeleteCriticalSection(storage);
+    };
+    return;
+}
+
+// ---- 条件变量（CONDITION_VARIABLE） ----
+
+pub fn cond_init(storage: Int) -> Result<Unit, Error> {
+    unsafe {
+        InitializeConditionVariable(storage);
+    };
+    return ok(());
+}
+
+pub fn cond_wait(cond_storage: Int, mutex_storage: Int) -> Result<Unit, Error> {
+    var signaled: Int = 0;
+    unsafe {
+        signaled = SleepConditionVariableCS(cond_storage, mutex_storage, INFINITE);
+    };
+    if ((signaled & 0xFF) == 0) {
+        return err(Error::new(last_error_message("SleepConditionVariableCS failed")));
+    }
+    return ok(());
+}
+
+pub fn cond_wait_timeout(cond_storage: Int, mutex_storage: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    var signaled: Int = 0;
+    unsafe {
+        signaled = SleepConditionVariableCS(cond_storage, mutex_storage, wait_timeout_value(timeout_ms));
+    };
+    if ((signaled & 0xFF) != 0) {
+        return ok(true);
+    }
+    var code: Int = 0;
+    unsafe {
+        code = GetLastError();
+    };
+    code = code & 0xFFFFFFFF;
+    if (code == ERROR_TIMEOUT) {
+        return ok(false);
+    }
+    return err(Error::new(map_win32_error("SleepConditionVariableCS failed", code)));
+}
+
+pub fn cond_signal(storage: Int) -> Result<Unit, Error> {
+    unsafe {
+        WakeConditionVariable(storage);
+    };
+    return ok(());
+}
+
+pub fn cond_broadcast(storage: Int) -> Result<Unit, Error> {
+    unsafe {
+        WakeAllConditionVariable(storage);
+    };
+    return ok(());
+}
+
+pub fn cond_destroy(storage: Int) -> Unit {
+    return;
+}
+
+// ---- 读写锁（SRWLOCK） ----
+
+pub fn rwlock_init(storage: Int) -> Result<Unit, Error> {
+    unsafe {
+        InitializeSRWLock(storage);
+    };
+    return ok(());
+}
+
+pub fn rwlock_lock_shared(storage: Int) -> Result<Unit, Error> {
+    unsafe {
+        AcquireSRWLockShared(storage);
+    };
+    return ok(());
+}
+
+pub fn rwlock_try_lock_shared(storage: Int) -> Result<Bool, Error> {
+    var acquired: Int = 0;
+    unsafe {
+        acquired = TryAcquireSRWLockShared(storage);
+    };
+    return ok((acquired & 0xFF) != 0);
+}
+
+pub fn rwlock_unlock_shared(storage: Int) -> Result<Unit, Error> {
+    unsafe {
+        ReleaseSRWLockShared(storage);
+    };
+    return ok(());
+}
+
+pub fn rwlock_lock_exclusive(storage: Int) -> Result<Unit, Error> {
+    unsafe {
+        AcquireSRWLockExclusive(storage);
+    };
+    return ok(());
+}
+
+pub fn rwlock_try_lock_exclusive(storage: Int) -> Result<Bool, Error> {
+    var acquired: Int = 0;
+    unsafe {
+        acquired = TryAcquireSRWLockExclusive(storage);
+    };
+    return ok((acquired & 0xFF) != 0);
+}
+
+pub fn rwlock_unlock_exclusive(storage: Int) -> Result<Unit, Error> {
+    unsafe {
+        ReleaseSRWLockExclusive(storage);
+    };
+    return ok(());
+}
+
+pub fn rwlock_destroy(storage: Int) -> Unit {
+    return;
+}
+
+// ---- 信号量（CreateSemaphoreW / ReleaseSemaphore） ----
+
+pub fn semaphore_storage_init(storage: Int, initial: Int, maximum: Int) -> Result<Unit, Error> {
+    if (maximum <= 0 || maximum > SEM_MAXIMUM_LIMIT || initial < 0 || initial > maximum) {
+        return err(Error::new(pure::invalid_argument_message("semaphore requires 0 <= initial <= maximum <= 2147483647 and maximum > 0")));
+    }
+    var handle: Int = 0;
+    unsafe {
+        handle = CreateSemaphoreW(0, initial, maximum, 0);
+    };
+    if (handle == 0) {
+        return err(Error::new(last_error_message("CreateSemaphoreW failed")));
+    }
+    pure::store_i64_at(storage, 0, handle);
+    return ok(());
+}
+
+pub fn semaphore_storage_wait(storage: Int) -> Result<Unit, Error> {
+    let handle = pure::load_i64_at(storage, 0);
+    if (handle == 0) {
+        return err(Error::new(pure::invalid_argument_message("semaphore is not initialized")));
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = WaitForSingleObject(handle, INFINITE);
+    };
+    rc = rc & 0xFFFFFFFF;
+    if (rc == WAIT_OBJECT_0) {
+        return ok(());
+    }
+    if (rc == WAIT_FAILED_OS) {
+        return err(Error::new(last_error_message("WaitForSingleObject failed")));
+    }
+    return err(Error::new(pure::wait_failed_message("unexpected semaphore wait result: " + format("{}", rc))));
+}
+
+pub fn semaphore_storage_try_wait(storage: Int) -> Result<Bool, Error> {
+    let handle = pure::load_i64_at(storage, 0);
+    if (handle == 0) {
+        return err(Error::new(pure::invalid_argument_message("semaphore is not initialized")));
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = WaitForSingleObject(handle, 0);
+    };
+    rc = rc & 0xFFFFFFFF;
+    if (rc == WAIT_OBJECT_0) {
+        return ok(true);
+    }
+    if (rc == WAIT_TIMEOUT_OS) {
+        return ok(false);
+    }
+    if (rc == WAIT_FAILED_OS) {
+        return err(Error::new(last_error_message("WaitForSingleObject failed")));
+    }
+    return err(Error::new(pure::wait_failed_message("unexpected semaphore wait result: " + format("{}", rc))));
+}
+
+pub fn semaphore_storage_wait_timeout(storage: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    let handle = pure::load_i64_at(storage, 0);
+    if (handle == 0) {
+        return err(Error::new(pure::invalid_argument_message("semaphore is not initialized")));
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = WaitForSingleObject(handle, wait_timeout_value(timeout_ms));
+    };
+    rc = rc & 0xFFFFFFFF;
+    if (rc == WAIT_OBJECT_0) {
+        return ok(true);
+    }
+    if (rc == WAIT_TIMEOUT_OS) {
+        return ok(false);
+    }
+    if (rc == WAIT_FAILED_OS) {
+        return err(Error::new(last_error_message("WaitForSingleObject failed")));
+    }
+    return err(Error::new(pure::wait_failed_message("unexpected semaphore wait result: " + format("{}", rc))));
+}
+
+pub fn semaphore_storage_post(storage: Int) -> Result<Unit, Error> {
+    let handle = pure::load_i64_at(storage, 0);
+    if (handle == 0) {
+        return err(Error::new(pure::invalid_argument_message("semaphore is not initialized")));
+    }
+    var released: Int = 0;
+    unsafe {
+        released = ReleaseSemaphore(handle, 1, 0);
+    };
+    if ((released & 0xFF) == 0) {
+        return err(Error::new(last_error_message("ReleaseSemaphore failed")));
+    }
+    return ok(());
+}
+
+pub fn semaphore_storage_destroy(storage: Int) -> Unit {
+    let handle = pure::load_i64_at(storage, 0);
+    if (handle != 0) {
+        unsafe {
+            CloseHandle(handle);
+        };
+        pure::store_i64_at(storage, 0, 0);
+    }
+    return;
+}
+
+// ---- 事件（CreateEventW） ----
+
+pub fn event_init(storage: Int, manual_reset: Bool, initial_state: Bool) -> Result<Unit, Error> {
+    var manual: Int = 0;
+    if (manual_reset) {
+        manual = 1;
+    }
+    var initial: Int = 0;
+    if (initial_state) {
+        initial = 1;
+    }
+    var handle: Int = 0;
+    unsafe {
+        handle = CreateEventW(0, manual, initial, 0);
+    };
+    if (handle == 0) {
+        return err(Error::new(last_error_message("CreateEventW failed")));
+    }
+    pure::store_i64_at(storage, 0, handle);
+    return ok(());
+}
+
+pub fn event_set(storage: Int) -> Result<Unit, Error> {
+    let handle = pure::load_i64_at(storage, 0);
+    if (handle == 0) {
+        return err(Error::new(pure::invalid_argument_message("event is not initialized")));
+    }
+    var ok_flag: Int = 0;
+    unsafe {
+        ok_flag = SetEvent(handle);
+    };
+    if ((ok_flag & 0xFF) == 0) {
+        return err(Error::new(last_error_message("SetEvent failed")));
+    }
+    return ok(());
+}
+
+pub fn event_reset(storage: Int) -> Result<Unit, Error> {
+    let handle = pure::load_i64_at(storage, 0);
+    if (handle == 0) {
+        return err(Error::new(pure::invalid_argument_message("event is not initialized")));
+    }
+    var ok_flag: Int = 0;
+    unsafe {
+        ok_flag = ResetEvent(handle);
+    };
+    if ((ok_flag & 0xFF) == 0) {
+        return err(Error::new(last_error_message("ResetEvent failed")));
+    }
+    return ok(());
+}
+
+pub fn event_wait(storage: Int) -> Result<Unit, Error> {
+    let handle = pure::load_i64_at(storage, 0);
+    if (handle == 0) {
+        return err(Error::new(pure::invalid_argument_message("event is not initialized")));
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = WaitForSingleObject(handle, INFINITE);
+    };
+    rc = rc & 0xFFFFFFFF;
+    if (rc == WAIT_OBJECT_0) {
+        return ok(());
+    }
+    if (rc == WAIT_FAILED_OS) {
+        return err(Error::new(last_error_message("WaitForSingleObject failed")));
+    }
+    return err(Error::new(pure::wait_failed_message("unexpected event wait result: " + format("{}", rc))));
+}
+
+pub fn event_wait_timeout(storage: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    let handle = pure::load_i64_at(storage, 0);
+    if (handle == 0) {
+        return err(Error::new(pure::invalid_argument_message("event is not initialized")));
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = WaitForSingleObject(handle, wait_timeout_value(timeout_ms));
+    };
+    rc = rc & 0xFFFFFFFF;
+    if (rc == WAIT_OBJECT_0) {
+        return ok(true);
+    }
+    if (rc == WAIT_TIMEOUT_OS) {
+        return ok(false);
+    }
+    if (rc == WAIT_FAILED_OS) {
+        return err(Error::new(last_error_message("WaitForSingleObject failed")));
+    }
+    return err(Error::new(pure::wait_failed_message("unexpected event wait result: " + format("{}", rc))));
+}
+
+pub fn event_destroy(storage: Int) -> Unit {
+    let handle = pure::load_i64_at(storage, 0);
+    if (handle != 0) {
+        unsafe {
+            CloseHandle(handle);
+        };
+        pure::store_i64_at(storage, 0, 0);
+    }
+    return;
+}
+
+// ---- 线程（CreateThread） ----
+
+/// 以原生入口地址与参数创建线程，结果写入线程控制块。
+pub fn thread_spawn(block: Int, entry_addr: Int, param: Int) -> Result<Unit, Error> {
+    if (entry_addr == 0) {
+        return err(Error::new(pure::invalid_argument_message("thread entry address must be non-zero")));
+    }
+    var handle: Int = 0;
+    unsafe {
+        handle = CreateThread(0, 0, entry_addr, param, 0, block + pure::THREAD_OFF_TID);
+    };
+    if (handle == 0) {
+        return err(Error::new(last_error_message("CreateThread failed")));
+    }
+    pure::store_i64_at(block, pure::THREAD_OFF_HANDLE, handle);
+    pure::store_i64_at(block, pure::THREAD_OFF_STATE, pure::THREAD_STATE_STARTED);
+    return ok(());
+}
+
+/// 等待线程结束：返回等待结果码（0=已结束 / 1=超时），线程结束后记录退出码并标记 joined。
+pub fn thread_wait(block: Int, timeout_ms: Int) -> Result<Int, Error> {
+    let state = pure::load_i64_at(block, pure::THREAD_OFF_STATE);
+    if ((state & pure::THREAD_STATE_STARTED) == 0) {
+        return err(Error::new(pure::invalid_argument_message("thread is not started")));
+    }
+    if ((state & pure::THREAD_STATE_DETACHED) != 0) {
+        return err(Error::new(pure::invalid_argument_message("cannot wait on a detached thread")));
+    }
+    if ((state & pure::THREAD_STATE_JOINED) != 0) {
+        return ok(pure::WAIT_SIGNALED);
+    }
+    let handle = pure::load_i64_at(block, pure::THREAD_OFF_HANDLE);
+    if (handle == 0) {
+        return err(Error::new(pure::invalid_argument_message("thread handle is not available")));
+    }
+    var rc: Int = 0;
+    unsafe {
+        rc = WaitForSingleObject(handle, wait_timeout_value(timeout_ms));
+    };
+    rc = rc & 0xFFFFFFFF;
+    if (rc == WAIT_OBJECT_0) {
+        var got: Int = 0;
+        unsafe {
+            got = GetExitCodeThread(handle, block + pure::THREAD_OFF_EXIT_CODE);
+        };
+        if ((got & 0xFF) == 0) {
+            return err(Error::new(last_error_message("GetExitCodeThread failed")));
+        }
+        let exit_code = pure::load_u32_at(block, pure::THREAD_OFF_EXIT_CODE);
+        pure::store_i64_at(block, pure::THREAD_OFF_EXIT_CODE, exit_code);
+        pure::store_i64_at(block, pure::THREAD_OFF_STATE, state | pure::THREAD_STATE_JOINED);
+        return ok(pure::WAIT_SIGNALED);
+    }
+    if (rc == WAIT_TIMEOUT_OS) {
+        return ok(pure::WAIT_TIMEOUT);
+    }
+    if (rc == WAIT_FAILED_OS) {
+        return err(Error::new(last_error_message("WaitForSingleObject failed")));
+    }
+    return err(Error::new(pure::wait_failed_message("unexpected wait result: " + format("{}", rc))));
+}
+
+/// 分离线程（不再可等待；关闭原生句柄，线程退出后由系统回收）。
+pub fn thread_detach(block: Int) -> Result<Unit, Error> {
+    let state = pure::load_i64_at(block, pure::THREAD_OFF_STATE);
+    if ((state & pure::THREAD_STATE_STARTED) == 0) {
+        return err(Error::new(pure::invalid_argument_message("thread is not started")));
+    }
+    if ((state & pure::THREAD_STATE_JOINED) != 0) {
+        return err(Error::new(pure::invalid_argument_message("thread already joined")));
+    }
+    if ((state & pure::THREAD_STATE_DETACHED) != 0) {
+        return ok(());
+    }
+    let handle = pure::load_i64_at(block, pure::THREAD_OFF_HANDLE);
+    if (handle != 0) {
+        var closed: Int = 0;
+        unsafe {
+            closed = CloseHandle(handle);
+        };
+        if ((closed & 0xFF) == 0) {
+            return err(Error::new(last_error_message("CloseHandle failed")));
+        }
+        pure::store_i64_at(block, pure::THREAD_OFF_HANDLE, 0);
+    }
+    pure::store_i64_at(block, pure::THREAD_OFF_STATE, state | pure::THREAD_STATE_DETACHED);
+    return ok(());
+}
+
+/// 释放线程原生句柄（CloseHandle 不终止线程）。
+pub fn thread_cleanup(block: Int) -> Unit {
+    let handle = pure::load_i64_at(block, pure::THREAD_OFF_HANDLE);
+    if (handle != 0) {
+        unsafe {
+            CloseHandle(handle);
+        };
+        pure::store_i64_at(block, pure::THREAD_OFF_HANDLE, 0);
+    }
+    return;
+}

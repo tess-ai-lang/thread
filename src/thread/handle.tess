@@ -1,0 +1,81 @@
+// Tess.Thread 控制块管理层（依赖平台后端）
+//
+// 统一管理所有对象句柄（Int 指针 → 192 字节原生控制块）：
+// 分配清零并写入魔数/类型、句柄与类型校验、关闭标记、释放。
+// 依赖当前平台后端（win.tess；POSIX 构建时替换为 posix.tess）。
+
+import "thread.tess" as pure;
+import "win.tess" as backend;
+
+/// 对象类型对应的可读名称。
+pub fn kind_label(kind: Int) -> String {
+    if (kind == pure::KIND_THREAD) {
+        return "thread";
+    }
+    if (kind == pure::KIND_MUTEX) {
+        return "mutex";
+    }
+    if (kind == pure::KIND_CONDVAR) {
+        return "condvar";
+    }
+    if (kind == pure::KIND_RWLOCK) {
+        return "rwlock";
+    }
+    if (kind == pure::KIND_SEMAPHORE) {
+        return "semaphore";
+    }
+    if (kind == pure::KIND_EVENT) {
+        return "event";
+    }
+    if (kind == pure::KIND_ATOMIC) {
+        return "atomic";
+    }
+    return "handle";
+}
+
+/// 分配一个清零的控制块并写入魔数与类型。
+pub fn alloc_block(kind: Int) -> Result<Int, Error> {
+    let block = backend::alloc_zero(pure::CB_SIZE);
+    if (block == 0) {
+        return err(Error::new(pure::out_of_memory_message("control block allocation failed")));
+    }
+    pure::store_i64_at(block, pure::CB_OFF_MAGIC, pure::CB_MAGIC);
+    pure::store_i64_at(block, pure::CB_OFF_KIND, kind);
+    pure::store_i64_at(block, pure::CB_OFF_CLOSED, 0);
+    return ok(block);
+}
+
+/// 校验句柄并返回控制块指针：
+/// `<= 0` → `closed:`；魔数不符或类型不符 → `invalid argument:`；已关闭 → `closed:`。
+pub fn validate(handle_id: Int, kind: Int, label: String) -> Result<Int, Error> {
+    if (handle_id <= 0) {
+        return err(Error::new(pure::closed_message(label)));
+    }
+    if (pure::load_i64_at(handle_id, pure::CB_OFF_MAGIC) != pure::CB_MAGIC) {
+        return err(Error::new(pure::invalid_argument_message("invalid handle")));
+    }
+    let actual = pure::load_i64_at(handle_id, pure::CB_OFF_KIND);
+    if (actual != kind) {
+        return err(Error::new(pure::invalid_argument_message("handle kind mismatch: expected " + kind_label(kind) + ", got " + kind_label(actual))));
+    }
+    if (pure::load_i64_at(handle_id, pure::CB_OFF_CLOSED) != 0) {
+        return err(Error::new(pure::closed_message(label)));
+    }
+    return ok(handle_id);
+}
+
+/// 标记控制块为已关闭。
+pub fn mark_closed(block: Int) -> Unit {
+    if (block > 0) {
+        pure::store_i64_at(block, pure::CB_OFF_CLOSED, 1);
+    }
+    return;
+}
+
+/// 释放控制块原生内存。
+pub fn release_block(block: Int) -> Unit {
+    if (block > 0) {
+        backend::free_mem(block);
+    }
+    return;
+}

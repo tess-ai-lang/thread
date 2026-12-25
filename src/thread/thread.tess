@@ -1,0 +1,350 @@
+// Tess.Thread 纯逻辑层（平台无关，无 extern 依赖）
+//
+// 本模块只包含与平台无关的纯逻辑：控制块布局常量、等待结果码映射、
+// 错误消息构造与类别判定（类别前缀 `{kind}: {detail}`）、原生内存读写辅助
+// （unsafe 内建）、UTF-8 字节工具与 C 字符串处理。
+// 不声明任何 extern 符号，供 win.tess / posix.tess 后端与各封装层共用，可直接单测。
+
+import std::string;
+
+// ---- 控制块布局常量 ----
+
+/// 控制块魔数（"THRD"）。
+pub const CB_MAGIC: Int = 0x54485244;
+
+/// 控制块统一步长（字节）。
+pub const CB_SIZE: Int = 192;
+
+/// 控制块字段：魔数。
+pub const CB_OFF_MAGIC: Int = 0;
+/// 控制块字段：对象类型。
+pub const CB_OFF_KIND: Int = 8;
+/// 控制块字段：关闭标记（0 打开 / 1 已关闭）。
+pub const CB_OFF_CLOSED: Int = 16;
+/// 控制块保留字段。
+pub const CB_OFF_RESERVED: Int = 24;
+/// 原生存储起始偏移（各同步对象存储相对此偏移）。
+pub const CB_OFF_STORAGE: Int = 32;
+
+/// 对象类型：线程。
+pub const KIND_THREAD: Int = 1;
+/// 对象类型：互斥锁。
+pub const KIND_MUTEX: Int = 2;
+/// 对象类型：条件变量。
+pub const KIND_CONDVAR: Int = 3;
+/// 对象类型：读写锁。
+pub const KIND_RWLOCK: Int = 4;
+/// 对象类型：信号量。
+pub const KIND_SEMAPHORE: Int = 5;
+/// 对象类型：事件。
+pub const KIND_EVENT: Int = 6;
+/// 对象类型：原子对象。
+pub const KIND_ATOMIC: Int = 7;
+
+/// 线程控制块字段（绝对偏移）：原生句柄 / pthread_t。
+pub const THREAD_OFF_HANDLE: Int = 32;
+/// 线程控制块字段（绝对偏移）：线程 id。
+pub const THREAD_OFF_TID: Int = 40;
+/// 线程控制块字段（绝对偏移）：退出码。
+pub const THREAD_OFF_EXIT_CODE: Int = 48;
+/// 线程控制块字段（绝对偏移）：状态位掩码。
+pub const THREAD_OFF_STATE: Int = 56;
+/// 线程状态位：已创建。
+pub const THREAD_STATE_STARTED: Int = 1;
+/// 线程状态位：已分离（detach）。
+pub const THREAD_STATE_DETACHED: Int = 2;
+/// 线程状态位：已 join。
+pub const THREAD_STATE_JOINED: Int = 4;
+
+/// 原子对象存储相对偏移：Int 值。
+pub const ATOMIC_OFF_VALUE: Int = 0;
+/// 原子对象存储相对偏移：互斥锁存储（跨平台原子以原生互斥锁保护实现）。
+pub const ATOMIC_OFF_MUTEX: Int = 8;
+
+/// 事件存储相对偏移：手动重置标志。
+pub const EVENT_OFF_MANUAL: Int = 0;
+/// 事件存储相对偏移：状态（0/1）。
+pub const EVENT_OFF_STATE: Int = 8;
+/// 事件存储相对偏移：POSIX 内联互斥锁。
+pub const EVENT_OFF_MUTEX: Int = 16;
+/// 事件存储相对偏移：POSIX 内联条件变量。
+pub const EVENT_OFF_COND: Int = 56;
+
+// ---- 等待结果码 ----
+
+/// 等待结果：已触发 / 线程已结束。
+pub const WAIT_SIGNALED: Int = 0;
+/// 等待结果：超时。
+pub const WAIT_TIMEOUT: Int = 1;
+/// 等待结果：失败。
+pub const WAIT_ERROR: Int = 2;
+
+/// 等待结果码的文本描述（0=signaled、1=timeout、2=error、其它=unknown）。
+pub fn wait_outcome_text(code: Int) -> String {
+    if (code == WAIT_SIGNALED) {
+        return "signaled";
+    }
+    if (code == WAIT_TIMEOUT) {
+        return "timeout";
+    }
+    if (code == WAIT_ERROR) {
+        return "error";
+    }
+    return "unknown";
+}
+
+/// 等待结果码是否表示已触发。
+pub fn wait_outcome_is_signaled(code: Int) -> Bool {
+    return code == WAIT_SIGNALED;
+}
+
+/// 等待结果码是否表示超时。
+pub fn wait_outcome_is_timeout(code: Int) -> Bool {
+    return code == WAIT_TIMEOUT;
+}
+
+/// 超时参数是否为无限等待（负数）。
+pub fn timeout_is_infinite(timeout_ms: Int) -> Bool {
+    return timeout_ms < 0;
+}
+
+// ---- 错误消息 ----
+
+/// 构造 `{kind}: {detail}` 形式的错误消息。
+pub fn error_message(kind: String, detail: String) -> String {
+    return kind + ": " + detail;
+}
+
+pub fn invalid_argument_message(detail: String) -> String {
+    return error_message("invalid argument", detail);
+}
+
+pub fn closed_message(kind: String) -> String {
+    return error_message("closed", kind + " is closed");
+}
+
+pub fn timeout_message(context: String) -> String {
+    return error_message("timeout", context);
+}
+
+pub fn out_of_memory_message(detail: String) -> String {
+    return error_message("out of memory", detail);
+}
+
+pub fn deadlock_message(context: String) -> String {
+    return error_message("deadlock", context);
+}
+
+pub fn wait_failed_message(detail: String) -> String {
+    return error_message("wait failed", detail);
+}
+
+pub fn native_error_message(detail: String) -> String {
+    return error_message("native error", detail);
+}
+
+pub fn not_found_message(detail: String) -> String {
+    return error_message("not found", detail);
+}
+
+pub fn permission_denied_message(detail: String) -> String {
+    return error_message("permission denied", detail);
+}
+
+pub fn unsupported_platform_message(detail: String) -> String {
+    return error_message("unsupported platform", detail);
+}
+
+/// 错误消息是否属于指定类别（`{kind}: {detail}` 前缀匹配）。
+pub fn is_error_kind(message: String, kind: String) -> Bool {
+    return message.starts_with(kind + ": ");
+}
+
+pub fn is_invalid_argument(message: String) -> Bool {
+    return is_error_kind(message, "invalid argument");
+}
+
+pub fn is_closed(message: String) -> Bool {
+    return is_error_kind(message, "closed");
+}
+
+pub fn is_timeout(message: String) -> Bool {
+    return is_error_kind(message, "timeout");
+}
+
+pub fn is_out_of_memory(message: String) -> Bool {
+    return is_error_kind(message, "out of memory");
+}
+
+pub fn is_deadlock(message: String) -> Bool {
+    return is_error_kind(message, "deadlock");
+}
+
+pub fn is_wait_failed(message: String) -> Bool {
+    return is_error_kind(message, "wait failed");
+}
+
+pub fn is_native_error(message: String) -> Bool {
+    return is_error_kind(message, "native error");
+}
+
+pub fn is_not_found(message: String) -> Bool {
+    return is_error_kind(message, "not found");
+}
+
+pub fn is_permission_denied(message: String) -> Bool {
+    return is_error_kind(message, "permission denied");
+}
+
+pub fn is_unsupported_platform(message: String) -> Bool {
+    return is_error_kind(message, "unsupported platform");
+}
+
+// ---- 原生内存读写辅助（unsafe 内建） ----
+
+/// 读取原生内存中的一个无符号字节。
+pub fn load_u8_at(ptr: Int, offset: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_u8(ptr + offset);
+    };
+    return value & 0xFF;
+}
+
+/// 写入原生内存中的一个字节（只保留低 8 位）。
+pub fn store_u8_at(ptr: Int, offset: Int, value: Int) -> Unit {
+    unsafe {
+        store_u8(ptr + offset, value & 0xFF);
+    };
+    return;
+}
+
+/// 读取 8 字节指针/整数（小端 x86-64）。
+pub fn load_i64_at(ptr: Int, offset: Int) -> Int {
+    var value: Int = 0;
+    unsafe {
+        value = load_i64(ptr + offset);
+    };
+    return value;
+}
+
+/// 写入 8 字节指针/整数。
+pub fn store_i64_at(ptr: Int, offset: Int, value: Int) -> Unit {
+    unsafe {
+        store_i64(ptr + offset, value);
+    };
+    return;
+}
+
+/// 读取 32 位小端无符号整数。
+pub fn load_u32_at(ptr: Int, offset: Int) -> Int {
+    return load_u8_at(ptr, offset) | (load_u8_at(ptr, offset + 1) << 8) | (load_u8_at(ptr, offset + 2) << 16) | (load_u8_at(ptr, offset + 3) << 24);
+}
+
+/// 写入 32 位小端整数（只保留低 32 位）。
+pub fn store_u32_at(ptr: Int, offset: Int, value: Int) -> Unit {
+    store_u8_at(ptr, offset, value & 0xFF);
+    store_u8_at(ptr, offset + 1, (value >> 8) & 0xFF);
+    store_u8_at(ptr, offset + 2, (value >> 16) & 0xFF);
+    store_u8_at(ptr, offset + 3, (value >> 24) & 0xFF);
+    return;
+}
+
+// ---- UTF-8 与 C 字符串工具 ----
+
+/// 将 Tess 字符串按其 UTF-8 字节展开为字节数组。
+pub fn string_to_bytes(text: String) -> [UInt8] {
+    var out: [UInt8] = [];
+    let n = text.len();
+    var i = 0;
+    while (i < n) {
+        let b = string::byte_at(text, i);
+        out.push(b as UInt8);
+        i += 1;
+    }
+    return out;
+}
+
+/// 将字节数组按 UTF-8 解码为字符串；非法字节序列替换为 U+FFFD。
+pub fn bytes_to_string(bytes: [UInt8]) -> String {
+    var out = "";
+    let n = bytes.len();
+    var i = 0;
+    while (i < n) {
+        let b0 = bytes[i] as Int;
+        var need = 1;
+        var cp = b0;
+        if (b0 < 0x80) {
+            need = 1;
+            cp = b0;
+        } else if (b0 >= 0xF0 && b0 <= 0xF7) {
+            need = 4;
+            cp = b0 & 0x07;
+        } else if (b0 >= 0xE0) {
+            need = 3;
+            cp = b0 & 0x0F;
+        } else if (b0 >= 0xC0) {
+            need = 2;
+            cp = b0 & 0x1F;
+        } else {
+            need = 1;
+            cp = 0xFFFD;
+        }
+        var valid = true;
+        if (i + need > n) {
+            valid = false;
+        }
+        if (valid && need > 1) {
+            var k = 1;
+            while (k < need) {
+                let bx = bytes[i + k] as Int;
+                if ((bx & 0xC0) != 0x80) {
+                    valid = false;
+                    break;
+                }
+                cp = (cp << 6) | (bx & 0x3F);
+                k += 1;
+            }
+        }
+        if (!valid) {
+            need = 1;
+            cp = 0xFFFD;
+        }
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            cp = 0xFFFD;
+        }
+        out = out + format("{}", cp as Char);
+        i += need;
+    }
+    return out;
+}
+
+/// 将字符串按 UTF-8 字节写入原生缓冲区并追加 NUL 终止符，返回字节长度（不含 NUL）。
+pub fn write_cstr(buffer: Int, text: String) -> Int {
+    let n = text.len();
+    var i = 0;
+    while (i < n) {
+        store_u8_at(buffer, i, string::byte_at(text, i));
+        i += 1;
+    }
+    store_u8_at(buffer, n, 0);
+    return n;
+}
+
+/// 从 NUL 终止的原生 C 字符串读取文本，最多读取 `max_len` 字节。
+pub fn cstr_to_string(ptr: Int, max_len: Int) -> String {
+    if (ptr == 0) {
+        return "";
+    }
+    var bytes: [UInt8] = [];
+    var i = 0;
+    while (i < max_len) {
+        let b = load_u8_at(ptr, i);
+        if (b == 0) {
+            break;
+        }
+        bytes.push(b as UInt8);
+        i += 1;
+    }
+    return bytes_to_string(bytes);
+}

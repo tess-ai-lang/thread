@@ -1,0 +1,466 @@
+// Tess.Thread 同步原语封装层
+//
+// 在控制块管理层与平台后端之上提供完整的同步原语 API：
+// 互斥锁、条件变量、读写锁、信号量、事件与原子对象（原生互斥锁保护的 Int 单元）。
+// 所有对象显式创建/关闭（Tess 无析构函数）；关闭操作幂等，已关闭或非法句柄被忽略。
+// 所有等待接口的 timeout_ms 约定：< 0 无限等待，0 立即轮询，> 0 毫秒超时。
+
+import "thread.tess" as pure;
+import "handle.tess" as handle;
+import "win.tess" as backend;
+
+const SEM_MAXIMUM_LIMIT: Int = 2147483647;
+
+fn storage_of(block: Int) -> Int {
+    return block + pure::CB_OFF_STORAGE;
+}
+
+// ---- 互斥锁 ----
+
+/// 创建互斥锁，返回句柄。
+pub fn mutex_create() -> Result<Int, Error> {
+    let block = handle::alloc_block(pure::KIND_MUTEX)?;
+    match (backend::mutex_init(storage_of(block))) {
+        case ok(_) => {
+            return ok(block);
+        }
+        case err(e) => {
+            handle::release_block(block);
+            return err(e);
+        }
+    }
+}
+
+/// 加锁（阻塞）。
+pub fn mutex_lock(mutex_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(mutex_handle, pure::KIND_MUTEX, "mutex")?;
+    return backend::mutex_lock(storage_of(block));
+}
+
+/// 尝试加锁（不阻塞）：成功 true，已被占用 false。
+pub fn mutex_try_lock(mutex_handle: Int) -> Result<Bool, Error> {
+    let block = handle::validate(mutex_handle, pure::KIND_MUTEX, "mutex")?;
+    return backend::mutex_try_lock(storage_of(block));
+}
+
+/// 解锁。
+pub fn mutex_unlock(mutex_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(mutex_handle, pure::KIND_MUTEX, "mutex")?;
+    return backend::mutex_unlock(storage_of(block));
+}
+
+/// 关闭互斥锁并释放控制块（幂等）。
+pub fn mutex_close(mutex_handle: Int) -> Unit {
+    match (handle::validate(mutex_handle, pure::KIND_MUTEX, "mutex")) {
+        case ok(block) => {
+            backend::mutex_destroy(storage_of(block));
+            handle::mark_closed(block);
+        }
+        case err(_) => {
+            return;
+        }
+    }
+    return;
+}
+
+// ---- 条件变量 ----
+
+/// 创建条件变量，返回句柄。
+pub fn condvar_create() -> Result<Int, Error> {
+    let block = handle::alloc_block(pure::KIND_CONDVAR)?;
+    match (backend::cond_init(storage_of(block))) {
+        case ok(_) => {
+            return ok(block);
+        }
+        case err(e) => {
+            handle::release_block(block);
+            return err(e);
+        }
+    }
+}
+
+/// 在已持有的互斥锁上阻塞等待条件变量（返回前重新持有互斥锁）。
+pub fn condvar_wait(cond_handle: Int, mutex_handle: Int) -> Result<Unit, Error> {
+    let cond_block = handle::validate(cond_handle, pure::KIND_CONDVAR, "condvar")?;
+    let mutex_block = handle::validate(mutex_handle, pure::KIND_MUTEX, "mutex")?;
+    return backend::cond_wait(storage_of(cond_block), storage_of(mutex_block));
+}
+
+/// 带超时等待条件变量：true 已触发，false 超时（两种情况均重新持有互斥锁）。
+pub fn condvar_wait_timeout(cond_handle: Int, mutex_handle: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    let cond_block = handle::validate(cond_handle, pure::KIND_CONDVAR, "condvar")?;
+    let mutex_block = handle::validate(mutex_handle, pure::KIND_MUTEX, "mutex")?;
+    return backend::cond_wait_timeout(storage_of(cond_block), storage_of(mutex_block), timeout_ms);
+}
+
+/// 唤醒一个等待线程。
+pub fn condvar_signal(cond_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(cond_handle, pure::KIND_CONDVAR, "condvar")?;
+    return backend::cond_signal(storage_of(block));
+}
+
+/// 唤醒全部等待线程。
+pub fn condvar_broadcast(cond_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(cond_handle, pure::KIND_CONDVAR, "condvar")?;
+    return backend::cond_broadcast(storage_of(block));
+}
+
+/// 关闭条件变量并释放控制块（幂等）。
+pub fn condvar_close(cond_handle: Int) -> Unit {
+    match (handle::validate(cond_handle, pure::KIND_CONDVAR, "condvar")) {
+        case ok(block) => {
+            backend::cond_destroy(storage_of(block));
+            handle::mark_closed(block);
+        }
+        case err(_) => {
+            return;
+        }
+    }
+    return;
+}
+
+// ---- 读写锁 ----
+
+/// 创建读写锁，返回句柄。
+pub fn rwlock_create() -> Result<Int, Error> {
+    let block = handle::alloc_block(pure::KIND_RWLOCK)?;
+    match (backend::rwlock_init(storage_of(block))) {
+        case ok(_) => {
+            return ok(block);
+        }
+        case err(e) => {
+            handle::release_block(block);
+            return err(e);
+        }
+    }
+}
+
+/// 获取共享（读）锁（阻塞）。
+pub fn rwlock_lock_shared(rwlock_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(rwlock_handle, pure::KIND_RWLOCK, "rwlock")?;
+    return backend::rwlock_lock_shared(storage_of(block));
+}
+
+/// 尝试获取共享（读）锁：成功 true，否则 false。
+pub fn rwlock_try_lock_shared(rwlock_handle: Int) -> Result<Bool, Error> {
+    let block = handle::validate(rwlock_handle, pure::KIND_RWLOCK, "rwlock")?;
+    return backend::rwlock_try_lock_shared(storage_of(block));
+}
+
+/// 释放共享（读）锁。
+pub fn rwlock_unlock_shared(rwlock_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(rwlock_handle, pure::KIND_RWLOCK, "rwlock")?;
+    return backend::rwlock_unlock_shared(storage_of(block));
+}
+
+/// 获取独占（写）锁（阻塞）。
+pub fn rwlock_lock_exclusive(rwlock_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(rwlock_handle, pure::KIND_RWLOCK, "rwlock")?;
+    return backend::rwlock_lock_exclusive(storage_of(block));
+}
+
+/// 尝试获取独占（写）锁：成功 true，否则 false。
+pub fn rwlock_try_lock_exclusive(rwlock_handle: Int) -> Result<Bool, Error> {
+    let block = handle::validate(rwlock_handle, pure::KIND_RWLOCK, "rwlock")?;
+    return backend::rwlock_try_lock_exclusive(storage_of(block));
+}
+
+/// 释放独占（写）锁。
+pub fn rwlock_unlock_exclusive(rwlock_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(rwlock_handle, pure::KIND_RWLOCK, "rwlock")?;
+    return backend::rwlock_unlock_exclusive(storage_of(block));
+}
+
+/// 关闭读写锁并释放控制块（幂等）。
+pub fn rwlock_close(rwlock_handle: Int) -> Unit {
+    match (handle::validate(rwlock_handle, pure::KIND_RWLOCK, "rwlock")) {
+        case ok(block) => {
+            backend::rwlock_destroy(storage_of(block));
+            handle::mark_closed(block);
+        }
+        case err(_) => {
+            return;
+        }
+    }
+    return;
+}
+
+// ---- 信号量 ----
+
+/// 创建信号量（0 <= initial <= maximum <= 2147483647，maximum > 0），返回句柄。
+pub fn semaphore_create(initial: Int, maximum: Int) -> Result<Int, Error> {
+    if (maximum <= 0 || maximum > SEM_MAXIMUM_LIMIT || initial < 0 || initial > maximum) {
+        return err(Error::new(pure::invalid_argument_message("semaphore requires 0 <= initial <= maximum <= 2147483647 and maximum > 0")));
+    }
+    let block = handle::alloc_block(pure::KIND_SEMAPHORE)?;
+    match (backend::semaphore_storage_init(storage_of(block), initial, maximum)) {
+        case ok(_) => {
+            return ok(block);
+        }
+        case err(e) => {
+            handle::release_block(block);
+            return err(e);
+        }
+    }
+}
+
+/// 等待信号量（计数 > 0 时减一并返回，否则阻塞）。
+pub fn semaphore_wait(semaphore_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(semaphore_handle, pure::KIND_SEMAPHORE, "semaphore")?;
+    return backend::semaphore_storage_wait(storage_of(block));
+}
+
+/// 尝试等待信号量（不阻塞）：成功 true，否则 false。
+pub fn semaphore_try_wait(semaphore_handle: Int) -> Result<Bool, Error> {
+    let block = handle::validate(semaphore_handle, pure::KIND_SEMAPHORE, "semaphore")?;
+    return backend::semaphore_storage_try_wait(storage_of(block));
+}
+
+/// 带超时等待信号量：true 获取成功，false 超时。
+pub fn semaphore_wait_timeout(semaphore_handle: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    let block = handle::validate(semaphore_handle, pure::KIND_SEMAPHORE, "semaphore")?;
+    return backend::semaphore_storage_wait_timeout(storage_of(block), timeout_ms);
+}
+
+/// 释放信号量（计数加一）。
+pub fn semaphore_post(semaphore_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(semaphore_handle, pure::KIND_SEMAPHORE, "semaphore")?;
+    return backend::semaphore_storage_post(storage_of(block));
+}
+
+/// 关闭信号量并释放控制块（幂等）。
+pub fn semaphore_close(semaphore_handle: Int) -> Unit {
+    match (handle::validate(semaphore_handle, pure::KIND_SEMAPHORE, "semaphore")) {
+        case ok(block) => {
+            backend::semaphore_storage_destroy(storage_of(block));
+            handle::mark_closed(block);
+        }
+        case err(_) => {
+            return;
+        }
+    }
+    return;
+}
+
+// ---- 事件 ----
+
+/// 创建事件（manual_reset=true 手动重置，false 自动重置），返回句柄。
+pub fn event_create(manual_reset: Bool, initial_state: Bool) -> Result<Int, Error> {
+    let block = handle::alloc_block(pure::KIND_EVENT)?;
+    match (backend::event_init(storage_of(block), manual_reset, initial_state)) {
+        case ok(_) => {
+            return ok(block);
+        }
+        case err(e) => {
+            handle::release_block(block);
+            return err(e);
+        }
+    }
+}
+
+/// 置事件为已触发。
+pub fn event_set(event_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(event_handle, pure::KIND_EVENT, "event")?;
+    return backend::event_set(storage_of(block));
+}
+
+/// 置事件为未触发。
+pub fn event_reset(event_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(event_handle, pure::KIND_EVENT, "event")?;
+    return backend::event_reset(storage_of(block));
+}
+
+/// 阻塞等待事件触发。
+pub fn event_wait(event_handle: Int) -> Result<Unit, Error> {
+    let block = handle::validate(event_handle, pure::KIND_EVENT, "event")?;
+    return backend::event_wait(storage_of(block));
+}
+
+/// 带超时等待事件：true 已触发，false 超时。
+pub fn event_wait_timeout(event_handle: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    let block = handle::validate(event_handle, pure::KIND_EVENT, "event")?;
+    return backend::event_wait_timeout(storage_of(block), timeout_ms);
+}
+
+/// 关闭事件并释放控制块（幂等）。
+pub fn event_close(event_handle: Int) -> Unit {
+    match (handle::validate(event_handle, pure::KIND_EVENT, "event")) {
+        case ok(block) => {
+            backend::event_destroy(storage_of(block));
+            handle::mark_closed(block);
+        }
+        case err(_) => {
+            return;
+        }
+    }
+    return;
+}
+
+// ---- 原子对象（原生互斥锁保护的 Int 单元，跨平台语义一致） ----
+
+fn atomic_value_storage(block: Int) -> Int {
+    return storage_of(block) + pure::ATOMIC_OFF_VALUE;
+}
+
+fn atomic_mutex_storage(block: Int) -> Int {
+    return storage_of(block) + pure::ATOMIC_OFF_MUTEX;
+}
+
+/// 创建原子对象（初始值 initial），返回句柄。
+pub fn atomic_create(initial: Int) -> Result<Int, Error> {
+    let block = handle::alloc_block(pure::KIND_ATOMIC)?;
+    match (backend::mutex_init(atomic_mutex_storage(block))) {
+        case ok(_) => {
+            pure::store_i64_at(atomic_value_storage(block), 0, initial);
+            return ok(block);
+        }
+        case err(e) => {
+            handle::release_block(block);
+            return err(e);
+        }
+    }
+}
+
+/// 原子读取当前值。
+pub fn atomic_load(atomic_handle: Int) -> Result<Int, Error> {
+    let block = handle::validate(atomic_handle, pure::KIND_ATOMIC, "atomic")?;
+    match (backend::mutex_lock(atomic_mutex_storage(block))) {
+        case ok(_) => {
+            let value = pure::load_i64_at(atomic_value_storage(block), 0);
+            let unlocked = backend::mutex_unlock(atomic_mutex_storage(block));
+            match (unlocked) {
+                case ok(_) => {
+                    return ok(value);
+                }
+                case err(e) => {
+                    return err(e);
+                }
+            }
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+/// 原子写入新值。
+pub fn atomic_store(atomic_handle: Int, value: Int) -> Result<Unit, Error> {
+    let block = handle::validate(atomic_handle, pure::KIND_ATOMIC, "atomic")?;
+    match (backend::mutex_lock(atomic_mutex_storage(block))) {
+        case ok(_) => {
+            pure::store_i64_at(atomic_value_storage(block), 0, value);
+            return backend::mutex_unlock(atomic_mutex_storage(block));
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+/// 原子加并返回旧值。
+pub fn atomic_fetch_add(atomic_handle: Int, delta: Int) -> Result<Int, Error> {
+    let block = handle::validate(atomic_handle, pure::KIND_ATOMIC, "atomic")?;
+    match (backend::mutex_lock(atomic_mutex_storage(block))) {
+        case ok(_) => {
+            let previous = pure::load_i64_at(atomic_value_storage(block), 0);
+            pure::store_i64_at(atomic_value_storage(block), 0, previous + delta);
+            let unlocked = backend::mutex_unlock(atomic_mutex_storage(block));
+            match (unlocked) {
+                case ok(_) => {
+                    return ok(previous);
+                }
+                case err(e) => {
+                    return err(e);
+                }
+            }
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+/// 原子减并返回旧值。
+pub fn atomic_fetch_sub(atomic_handle: Int, delta: Int) -> Result<Int, Error> {
+    let block = handle::validate(atomic_handle, pure::KIND_ATOMIC, "atomic")?;
+    match (backend::mutex_lock(atomic_mutex_storage(block))) {
+        case ok(_) => {
+            let previous = pure::load_i64_at(atomic_value_storage(block), 0);
+            pure::store_i64_at(atomic_value_storage(block), 0, previous - delta);
+            let unlocked = backend::mutex_unlock(atomic_mutex_storage(block));
+            match (unlocked) {
+                case ok(_) => {
+                    return ok(previous);
+                }
+                case err(e) => {
+                    return err(e);
+                }
+            }
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+/// 原子交换为新值并返回旧值。
+pub fn atomic_exchange(atomic_handle: Int, value: Int) -> Result<Int, Error> {
+    let block = handle::validate(atomic_handle, pure::KIND_ATOMIC, "atomic")?;
+    match (backend::mutex_lock(atomic_mutex_storage(block))) {
+        case ok(_) => {
+            let previous = pure::load_i64_at(atomic_value_storage(block), 0);
+            pure::store_i64_at(atomic_value_storage(block), 0, value);
+            let unlocked = backend::mutex_unlock(atomic_mutex_storage(block));
+            match (unlocked) {
+                case ok(_) => {
+                    return ok(previous);
+                }
+                case err(e) => {
+                    return err(e);
+                }
+            }
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+/// 原子比较并交换：当前值等于 expected 时写入 desired；返回旧值（旧值 == expected 表示成功）。
+pub fn atomic_compare_exchange(atomic_handle: Int, expected: Int, desired: Int) -> Result<Int, Error> {
+    let block = handle::validate(atomic_handle, pure::KIND_ATOMIC, "atomic")?;
+    match (backend::mutex_lock(atomic_mutex_storage(block))) {
+        case ok(_) => {
+            let previous = pure::load_i64_at(atomic_value_storage(block), 0);
+            if (previous == expected) {
+                pure::store_i64_at(atomic_value_storage(block), 0, desired);
+            }
+            let unlocked = backend::mutex_unlock(atomic_mutex_storage(block));
+            match (unlocked) {
+                case ok(_) => {
+                    return ok(previous);
+                }
+                case err(e) => {
+                    return err(e);
+                }
+            }
+        }
+        case err(e) => {
+            return err(e);
+        }
+    }
+}
+
+/// 关闭原子对象并释放控制块（幂等）。
+pub fn atomic_close(atomic_handle: Int) -> Unit {
+    match (handle::validate(atomic_handle, pure::KIND_ATOMIC, "atomic")) {
+        case ok(block) => {
+            backend::mutex_destroy(atomic_mutex_storage(block));
+            handle::mark_closed(block);
+        }
+        case err(_) => {
+            return;
+        }
+    }
+    return;
+}

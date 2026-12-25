@@ -1,0 +1,84 @@
+[package]
+name = "tess_thread"
+version = "0.1.0"
+
+[lib]
+kind = "cdylib"
+root = "src/thread/tess.thread.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+package_name = { symbol = "tess_thread_package_name" }
+package_version = { symbol = "tess_thread_package_version" }
+package_platform = { symbol = "tess_thread_package_platform" }
+is_error_kind = { symbol = "tess_thread_is_error_kind" }
+is_invalid_argument = { symbol = "tess_thread_is_invalid_argument" }
+is_closed = { symbol = "tess_thread_is_closed" }
+is_timeout = { symbol = "tess_thread_is_timeout" }
+is_out_of_memory = { symbol = "tess_thread_is_out_of_memory" }
+is_deadlock = { symbol = "tess_thread_is_deadlock" }
+is_wait_failed = { symbol = "tess_thread_is_wait_failed" }
+is_native_error = { symbol = "tess_thread_is_native_error" }
+is_not_found = { symbol = "tess_thread_is_not_found" }
+is_permission_denied = { symbol = "tess_thread_is_permission_denied" }
+wait_outcome_text = { symbol = "tess_thread_wait_outcome_text" }
+wait_outcome_is_signaled = { symbol = "tess_thread_wait_outcome_is_signaled" }
+wait_outcome_is_timeout = { symbol = "tess_thread_wait_outcome_is_timeout" }
+thread_spawn = { symbol = "tess_thread_thread_spawn" }
+thread_wait = { symbol = "tess_thread_thread_wait" }
+thread_join = { symbol = "tess_thread_thread_join" }
+thread_exit_code = { symbol = "tess_thread_thread_exit_code" }
+thread_detach = { symbol = "tess_thread_thread_detach" }
+thread_close = { symbol = "tess_thread_thread_close" }
+thread_sleep_ms = { symbol = "tess_thread_thread_sleep_ms" }
+thread_yield = { symbol = "tess_thread_thread_yield" }
+thread_current_id = { symbol = "tess_thread_thread_current_id" }
+thread_hardware_concurrency = { symbol = "tess_thread_thread_hardware_concurrency" }
+thread_tick_ms = { symbol = "tess_thread_thread_tick_ms" }
+symbol_address = { symbol = "tess_thread_symbol_address" }
+mutex_create = { symbol = "tess_thread_mutex_create" }
+mutex_lock = { symbol = "tess_thread_mutex_lock" }
+mutex_try_lock = { symbol = "tess_thread_mutex_try_lock" }
+mutex_unlock = { symbol = "tess_thread_mutex_unlock" }
+mutex_close = { symbol = "tess_thread_mutex_close" }
+condvar_create = { symbol = "tess_thread_condvar_create" }
+condvar_wait = { symbol = "tess_thread_condvar_wait" }
+condvar_wait_timeout = { symbol = "tess_thread_condvar_wait_timeout" }
+condvar_signal = { symbol = "tess_thread_condvar_signal" }
+condvar_broadcast = { symbol = "tess_thread_condvar_broadcast" }
+condvar_close = { symbol = "tess_thread_condvar_close" }
+rwlock_create = { symbol = "tess_thread_rwlock_create" }
+rwlock_lock_shared = { symbol = "tess_thread_rwlock_lock_shared" }
+rwlock_try_lock_shared = { symbol = "tess_thread_rwlock_try_lock_shared" }
+rwlock_unlock_shared = { symbol = "tess_thread_rwlock_unlock_shared" }
+rwlock_lock_exclusive = { symbol = "tess_thread_rwlock_lock_exclusive" }
+rwlock_try_lock_exclusive = { symbol = "tess_thread_rwlock_try_lock_exclusive" }
+rwlock_unlock_exclusive = { symbol = "tess_thread_rwlock_unlock_exclusive" }
+rwlock_close = { symbol = "tess_thread_rwlock_close" }
+semaphore_create = { symbol = "tess_thread_semaphore_create" }
+semaphore_wait = { symbol = "tess_thread_semaphore_wait" }
+semaphore_try_wait = { symbol = "tess_thread_semaphore_try_wait" }
+semaphore_wait_timeout = { symbol = "tess_thread_semaphore_wait_timeout" }
+semaphore_post = { symbol = "tess_thread_semaphore_post" }
+semaphore_close = { symbol = "tess_thread_semaphore_close" }
+event_create = { symbol = "tess_thread_event_create" }
+event_set = { symbol = "tess_thread_event_set" }
+event_reset = { symbol = "tess_thread_event_reset" }
+event_wait = { symbol = "tess_thread_event_wait" }
+event_wait_timeout = { symbol = "tess_thread_event_wait_timeout" }
+event_close = { symbol = "tess_thread_event_close" }
+atomic_create = { symbol = "tess_thread_atomic_create" }
+atomic_load = { symbol = "tess_thread_atomic_load" }
+atomic_store = { symbol = "tess_thread_atomic_store" }
+atomic_fetch_add = { symbol = "tess_thread_atomic_fetch_add" }
+atomic_fetch_sub = { symbol = "tess_thread_atomic_fetch_sub" }
+atomic_exchange = { symbol = "tess_thread_atomic_exchange" }
+atomic_compare_exchange = { symbol = "tess_thread_atomic_compare_exchange" }
+atomic_close = { symbol = "tess_thread_atomic_close" }
+
+[build]
+plugin-mode = "static"
+
+[plugins.tess_thread]
+tlb = "dist/tess.thread.0.1.0.tlb"

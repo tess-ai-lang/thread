@@ -1,0 +1,256 @@
+// Tess.Thread 多线程能力插件示例（独立 L2 插件宿主，单入口 + 子命令）
+// 运行（在 examples 目录下，需先生成 libs/tess.thread.0.1.0.tlb）：
+//   tessc run src/main.tess -- info
+//   tessc run src/main.tess -- thread [sleep_ms]
+//   tessc run src/main.tess -- mutex
+//   tessc run src/main.tess -- condvar [timeout_ms]
+//   tessc run src/main.tess -- rwlock
+//   tessc run src/main.tess -- semaphore
+//   tessc run src/main.tess -- event
+//   tessc run src/main.tess -- atomic
+//   tessc run src/main.tess -- symbol <library> <symbol>
+//   tessc run src/main.tess -- demo
+
+import std::cli;
+import plugin::tess_thread;
+
+fn print_usage() -> Unit {
+    eprintln("usage: tess_thread_examples <command> [args]");
+    eprintln("  info                       Print package metadata and thread info");
+    eprintln("  thread [sleep_ms]          Spawn a native thread and join it (default 50 ms)");
+    eprintln("  mutex                      Mutex lock/try_lock/unlock self-test");
+    eprintln("  condvar [timeout_ms]       Condvar timed wait self-test (default 20 ms)");
+    eprintln("  rwlock                     RWLock shared/exclusive self-test");
+    eprintln("  semaphore                  Semaphore counting self-test");
+    eprintln("  event                      Manual/auto reset event self-test");
+    eprintln("  atomic                     Atomic object operations self-test");
+    eprintln("  symbol <library> <symbol>  Resolve a native symbol address");
+    eprintln("  demo                       Run all self-tests");
+    return;
+}
+
+fn parse_int_or(text: String, fallback: Int) -> Int {
+    match (text.parse_int()) {
+        case some(v) => {
+            return v;
+        }
+        case none => {
+            return fallback;
+        }
+    }
+}
+
+fn resolve(library: String, symbol: String) -> Result<Int, Error> {
+    return tess_thread::symbol_address(&library, &symbol);
+}
+
+fn spawn_sleeper(ms: Int) -> Result<Int, Error> {
+    let platform = tess_thread::package_platform()?;
+    var lib = "kernel32.dll";
+    var sym = "Sleep";
+    var param = ms;
+    if (platform.starts_with("posix")) {
+        lib = "libc.so.6";
+        sym = "usleep";
+        param = ms * 1000;
+    }
+    let addr = resolve(lib, sym)?;
+    return tess_thread::thread_spawn(addr, param);
+}
+
+fn cmd_info() -> Result<Unit, Error> {
+    let name = tess_thread::package_name()?;
+    let version = tess_thread::package_version()?;
+    let platform = tess_thread::package_platform()?;
+    let tid = tess_thread::thread_current_id()?;
+    let concurrency = tess_thread::thread_hardware_concurrency()?;
+    let tick = tess_thread::thread_tick_ms()?;
+    print(format("package     : {} {}\n", name, version));
+    print(format("platform    : {}\n", platform));
+    print(format("thread id   : {}\n", tid));
+    print(format("concurrency : {}\n", concurrency));
+    print(format("tick ms     : {}\n", tick));
+    return ok(());
+}
+
+fn cmd_thread(ms: Int) -> Result<Unit, Error> {
+    print(format("spawning native thread for {} ms\n", ms));
+    let th = spawn_sleeper(ms)?;
+    let poll = tess_thread::thread_wait(th, 0)?;
+    let outcome = tess_thread::wait_outcome_text(poll)?;
+    print(format("poll wait outcome: {}\n", outcome));
+    let code = tess_thread::thread_join(th, ms + 5000)?;
+    print(format("join exit code: {}\n", code));
+    tess_thread::thread_close(th)?;
+    print("thread: ok\n");
+    return ok(());
+}
+
+fn cmd_mutex() -> Result<Unit, Error> {
+    let m = tess_thread::mutex_create()?;
+    tess_thread::mutex_lock(m)?;
+    tess_thread::mutex_unlock(m)?;
+    let locked = tess_thread::mutex_try_lock(m)?;
+    print(format("try_lock on free mutex: {}\n", locked));
+    tess_thread::mutex_unlock(m)?;
+    tess_thread::mutex_close(m)?;
+    print("mutex: ok\n");
+    return ok(());
+}
+
+fn cmd_condvar(timeout_ms: Int) -> Result<Unit, Error> {
+    let m = tess_thread::mutex_create()?;
+    let c = tess_thread::condvar_create()?;
+    tess_thread::mutex_lock(m)?;
+    let signaled = tess_thread::condvar_wait_timeout(c, m, timeout_ms)?;
+    print(format("condvar wait_timeout({} ms) signaled: {}\n", timeout_ms, signaled));
+    tess_thread::condvar_signal(c)?;
+    tess_thread::condvar_broadcast(c)?;
+    tess_thread::mutex_unlock(m)?;
+    tess_thread::condvar_close(c)?;
+    tess_thread::mutex_close(m)?;
+    print("condvar: ok\n");
+    return ok(());
+}
+
+fn cmd_rwlock() -> Result<Unit, Error> {
+    let l = tess_thread::rwlock_create()?;
+    tess_thread::rwlock_lock_shared(l)?;
+    tess_thread::rwlock_unlock_shared(l)?;
+    tess_thread::rwlock_lock_exclusive(l)?;
+    tess_thread::rwlock_unlock_exclusive(l)?;
+    let shared = tess_thread::rwlock_try_lock_shared(l)?;
+    print(format("try_lock_shared: {}\n", shared));
+    tess_thread::rwlock_unlock_shared(l)?;
+    let exclusive = tess_thread::rwlock_try_lock_exclusive(l)?;
+    print(format("try_lock_exclusive: {}\n", exclusive));
+    tess_thread::rwlock_unlock_exclusive(l)?;
+    tess_thread::rwlock_close(l)?;
+    print("rwlock: ok\n");
+    return ok(());
+}
+
+fn cmd_semaphore() -> Result<Unit, Error> {
+    let s = tess_thread::semaphore_create(2, 2)?;
+    let first = tess_thread::semaphore_try_wait(s)?;
+    tess_thread::semaphore_wait(s)?;
+    let third = tess_thread::semaphore_try_wait(s)?;
+    print(format("try_wait after 2 permits: {} then {}\n", first, third));
+    let timed = tess_thread::semaphore_wait_timeout(s, 15)?;
+    print(format("wait_timeout on empty: {}\n", timed));
+    tess_thread::semaphore_post(s)?;
+    let again = tess_thread::semaphore_try_wait(s)?;
+    print(format("try_wait after post: {}\n", again));
+    tess_thread::semaphore_close(s)?;
+    print("semaphore: ok\n");
+    return ok(());
+}
+
+fn cmd_event() -> Result<Unit, Error> {
+    let manual = tess_thread::event_create(true, false)?;
+    let before = tess_thread::event_wait_timeout(manual, 15)?;
+    tess_thread::event_set(manual)?;
+    let after = tess_thread::event_wait_timeout(manual, 100)?;
+    tess_thread::event_reset(manual)?;
+    let cleared = tess_thread::event_wait_timeout(manual, 0)?;
+    print(format("manual event: initial={} after_set={} after_reset={}\n", before, after, cleared));
+    tess_thread::event_close(manual)?;
+
+    let auto = tess_thread::event_create(false, true)?;
+    tess_thread::event_wait(auto)?;
+    let consumed = tess_thread::event_wait_timeout(auto, 0)?;
+    print(format("auto event consumed after wait: {}\n", consumed));
+    tess_thread::event_close(auto)?;
+    print("event: ok\n");
+    return ok(());
+}
+
+fn cmd_atomic() -> Result<Unit, Error> {
+    let a = tess_thread::atomic_create(10)?;
+    let old_add = tess_thread::atomic_fetch_add(a, 5)?;
+    let old_sub = tess_thread::atomic_fetch_sub(a, 3)?;
+    let old_exchange = tess_thread::atomic_exchange(a, 7)?;
+    let cas_ok = tess_thread::atomic_compare_exchange(a, 7, 9)?;
+    let cas_fail = tess_thread::atomic_compare_exchange(a, 1, 2)?;
+    tess_thread::atomic_store(a, 42)?;
+    let value = tess_thread::atomic_load(a)?;
+    print(format("fetch_add old={} fetch_sub old={} exchange old={}\n", old_add, old_sub, old_exchange));
+    print(format("cas ok old={} cas fail old={}\n", cas_ok, cas_fail));
+    print(format("final value: {}\n", value));
+    tess_thread::atomic_close(a)?;
+    print("atomic: ok\n");
+    return ok(());
+}
+
+fn cmd_symbol(args: [String]) -> Result<Unit, Error> {
+    if (args.len() < 4) {
+        return err(Error::new("usage: symbol <library> <symbol>"));
+    }
+    let library = args[2];
+    let symbol = args[3];
+    let addr = resolve(library, symbol)?;
+    print(format("{}!{} = {}\n", library, symbol, addr));
+    return ok(());
+}
+
+fn cmd_demo() -> Result<Unit, Error> {
+    cmd_info()?;
+    cmd_thread(50)?;
+    cmd_mutex()?;
+    cmd_condvar(20)?;
+    cmd_rwlock()?;
+    cmd_semaphore()?;
+    cmd_event()?;
+    cmd_atomic()?;
+    print("demo: ok\n");
+    return ok(());
+}
+
+fn main() -> Result<Unit, Error> {
+    let args = cli::args();
+    if (args.len() < 2) {
+        print_usage();
+        return err(Error::new("missing command"));
+    }
+    let command = args[1];
+    if (command == "info") {
+        return cmd_info();
+    }
+    if (command == "thread") {
+        var ms = 50;
+        if (args.len() >= 3) {
+            ms = parse_int_or(args[2], 50);
+        }
+        return cmd_thread(ms);
+    }
+    if (command == "mutex") {
+        return cmd_mutex();
+    }
+    if (command == "condvar") {
+        var timeout_ms = 20;
+        if (args.len() >= 3) {
+            timeout_ms = parse_int_or(args[2], 20);
+        }
+        return cmd_condvar(timeout_ms);
+    }
+    if (command == "rwlock") {
+        return cmd_rwlock();
+    }
+    if (command == "semaphore") {
+        return cmd_semaphore();
+    }
+    if (command == "event") {
+        return cmd_event();
+    }
+    if (command == "atomic") {
+        return cmd_atomic();
+    }
+    if (command == "symbol") {
+        return cmd_symbol(args);
+    }
+    if (command == "demo") {
+        return cmd_demo();
+    }
+    print_usage();
+    return err(Error::new(format("unknown command: {}", command)));
+}

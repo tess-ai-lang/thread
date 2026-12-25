@@ -1,0 +1,400 @@
+// Tess.Thread L2 插件根模块（多文件插件源码，直接维护）
+//
+// 本文件与同目录的 thread.tess（纯逻辑层）、handle.tess（控制块管理）、
+// sync.tess（同步原语封装）、worker.tess（线程管理封装）以及平台后端
+// win.tess / posix.tess 共同构成 L2 插件源码：作为 [lib] root 与独立 .tlb
+// 插件库（v0.6.7）的构建入口；版本（package_version）与平台（package_platform）
+// 字面量在本文件内直接维护（POSIX 构建时由 build.ps1 同步平台字面量）。
+// 平台后端：源码默认 import "win.tess"（封装层导入）；POSIX 构建时由 build.ps1
+// 在暂存目录用 posix.tess 覆盖 win.tess 后编译，源码不维护重复后端副本。
+// 约定：
+// - 导出函数通过 thread:: / sync:: / worker:: 限定调用底层实现；
+// - 导出函数签名须满足 Tess v0.6.7 L2 插件的 FFI 安全类型集（不使用结构体/枚举作导出类型）；
+// - 导出层字符串参数一律复制后再下传，避免跨 FFI 借用语义问题；
+// - 线程入口只接受原生函数地址：Tess 运行时为单线程模型，工作线程上不执行 Tess 代码。
+
+import "thread.tess" as thread;
+import "sync.tess" as sync;
+import "worker.tess" as worker;
+
+// ---- 内部：参数复制 ----
+
+fn plugin_copy_text(text: &String) -> String {
+    return text.to_string();
+}
+
+// ---- 导出：元数据 ----
+
+/// 组件包名称。
+pub fn package_name() -> String {
+    return "tess.thread";
+}
+
+/// 组件包版本（本文件内直接维护）。
+pub fn package_version() -> String {
+    return "0.1.0";
+}
+
+/// 组件包目标平台（本文件内直接维护；POSIX 构建时为 posix-x64）。
+pub fn package_platform() -> String {
+    return "win-x64";
+}
+
+// ---- 导出：错误判定 ----
+
+/// 错误消息是否属于指定类别（`{kind}: {detail}` 前缀匹配）。
+pub fn is_error_kind(message: &String, kind: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    let k = plugin_copy_text(kind);
+    return thread::is_error_kind(m, k);
+}
+
+/// 是否为参数非法。
+pub fn is_invalid_argument(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return thread::is_invalid_argument(m);
+}
+
+/// 是否为句柄/对象已关闭。
+pub fn is_closed(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return thread::is_closed(m);
+}
+
+/// 是否为超时错误。
+pub fn is_timeout(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return thread::is_timeout(m);
+}
+
+/// 是否为内存不足。
+pub fn is_out_of_memory(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return thread::is_out_of_memory(m);
+}
+
+/// 是否为死锁错误。
+pub fn is_deadlock(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return thread::is_deadlock(m);
+}
+
+/// 是否为等待失败。
+pub fn is_wait_failed(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return thread::is_wait_failed(m);
+}
+
+/// 是否为本地系统调用失败。
+pub fn is_native_error(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return thread::is_native_error(m);
+}
+
+/// 是否为符号/库未找到。
+pub fn is_not_found(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return thread::is_not_found(m);
+}
+
+/// 是否为权限不足。
+pub fn is_permission_denied(message: &String) -> Bool {
+    let m = plugin_copy_text(message);
+    return thread::is_permission_denied(m);
+}
+
+// ---- 导出：等待结果码 ----
+
+/// 等待结果码的文本描述（signaled / timeout / error / unknown）。
+pub fn wait_outcome_text(code: Int) -> String {
+    return thread::wait_outcome_text(code);
+}
+
+/// 等待结果码是否表示已触发 / 线程已结束。
+pub fn wait_outcome_is_signaled(code: Int) -> Bool {
+    return thread::wait_outcome_is_signaled(code);
+}
+
+/// 等待结果码是否表示超时。
+pub fn wait_outcome_is_timeout(code: Int) -> Bool {
+    return thread::wait_outcome_is_timeout(code);
+}
+
+// ---- 导出：线程管理 ----
+
+/// 以原生入口地址与参数创建线程，返回线程句柄（入口为非零原生函数地址）。
+pub fn thread_spawn(entry_addr: Int, param: Int) -> Result<Int, Error> {
+    return worker::thread_spawn(entry_addr, param);
+}
+
+/// 等待线程结束：返回等待结果码（0=已结束 / 1=超时）；结束后记录退出码并标记 joined。
+pub fn thread_wait(thread_handle: Int, timeout_ms: Int) -> Result<Int, Error> {
+    return worker::thread_wait(thread_handle, timeout_ms);
+}
+
+/// join 线程并返回退出码（超时返回 timeout 错误；timeout_ms < 0 无限等待）。
+pub fn thread_join(thread_handle: Int, timeout_ms: Int) -> Result<Int, Error> {
+    return worker::thread_join(thread_handle, timeout_ms);
+}
+
+/// 读取已结束线程的退出码（需先 thread_join 或 thread_wait 成功返回 signaled）。
+pub fn thread_exit_code(thread_handle: Int) -> Result<Int, Error> {
+    return worker::thread_exit_code(thread_handle);
+}
+
+/// 分离线程（不再可等待，退出后由系统回收资源）。
+pub fn thread_detach(thread_handle: Int) -> Result<Unit, Error> {
+    return worker::thread_detach(thread_handle);
+}
+
+/// 关闭线程句柄并释放控制块（幂等；不终止仍在运行的线程）。
+pub fn thread_close(thread_handle: Int) -> Unit {
+    worker::thread_close(thread_handle);
+    return;
+}
+
+/// 睡眠指定毫秒（负数返回 invalid argument）。
+pub fn thread_sleep_ms(duration_ms: Int) -> Result<Unit, Error> {
+    return worker::sleep_ms(duration_ms);
+}
+
+/// 让出当前时间片。
+pub fn thread_yield() -> Unit {
+    worker::yield_now();
+    return;
+}
+
+/// 当前线程 id。
+pub fn thread_current_id() -> Int {
+    return worker::current_thread_id();
+}
+
+/// 逻辑处理器数量（至少 1）。
+pub fn thread_hardware_concurrency() -> Int {
+    return worker::hardware_concurrency();
+}
+
+/// 单调时钟毫秒数。
+pub fn thread_tick_ms() -> Int {
+    return worker::tick_ms();
+}
+
+/// 解析原生符号地址（线程入口 / 动态调用互操作）。
+pub fn symbol_address(library_name: &String, symbol_name: &String) -> Result<Int, Error> {
+    let lib = plugin_copy_text(library_name);
+    let sym = plugin_copy_text(symbol_name);
+    return worker::symbol_address(lib, sym);
+}
+
+// ---- 导出：互斥锁 ----
+
+/// 创建互斥锁，返回句柄。
+pub fn mutex_create() -> Result<Int, Error> {
+    return sync::mutex_create();
+}
+
+/// 加锁（阻塞）。
+pub fn mutex_lock(mutex_handle: Int) -> Result<Unit, Error> {
+    return sync::mutex_lock(mutex_handle);
+}
+
+/// 尝试加锁（不阻塞）：成功 true，已被占用 false。
+pub fn mutex_try_lock(mutex_handle: Int) -> Result<Bool, Error> {
+    return sync::mutex_try_lock(mutex_handle);
+}
+
+/// 解锁。
+pub fn mutex_unlock(mutex_handle: Int) -> Result<Unit, Error> {
+    return sync::mutex_unlock(mutex_handle);
+}
+
+/// 关闭互斥锁并释放控制块（幂等）。
+pub fn mutex_close(mutex_handle: Int) -> Unit {
+    sync::mutex_close(mutex_handle);
+    return;
+}
+
+// ---- 导出：条件变量 ----
+
+/// 创建条件变量，返回句柄。
+pub fn condvar_create() -> Result<Int, Error> {
+    return sync::condvar_create();
+}
+
+/// 在已持有的互斥锁上阻塞等待条件变量（返回前重新持有互斥锁）。
+pub fn condvar_wait(cond_handle: Int, mutex_handle: Int) -> Result<Unit, Error> {
+    return sync::condvar_wait(cond_handle, mutex_handle);
+}
+
+/// 带超时等待条件变量：true 已触发，false 超时（两种情况均重新持有互斥锁）。
+pub fn condvar_wait_timeout(cond_handle: Int, mutex_handle: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    return sync::condvar_wait_timeout(cond_handle, mutex_handle, timeout_ms);
+}
+
+/// 唤醒一个等待线程。
+pub fn condvar_signal(cond_handle: Int) -> Result<Unit, Error> {
+    return sync::condvar_signal(cond_handle);
+}
+
+/// 唤醒全部等待线程。
+pub fn condvar_broadcast(cond_handle: Int) -> Result<Unit, Error> {
+    return sync::condvar_broadcast(cond_handle);
+}
+
+/// 关闭条件变量并释放控制块（幂等）。
+pub fn condvar_close(cond_handle: Int) -> Unit {
+    sync::condvar_close(cond_handle);
+    return;
+}
+
+// ---- 导出：读写锁 ----
+
+/// 创建读写锁，返回句柄。
+pub fn rwlock_create() -> Result<Int, Error> {
+    return sync::rwlock_create();
+}
+
+/// 获取共享（读）锁（阻塞）。
+pub fn rwlock_lock_shared(rwlock_handle: Int) -> Result<Unit, Error> {
+    return sync::rwlock_lock_shared(rwlock_handle);
+}
+
+/// 尝试获取共享（读）锁：成功 true，否则 false。
+pub fn rwlock_try_lock_shared(rwlock_handle: Int) -> Result<Bool, Error> {
+    return sync::rwlock_try_lock_shared(rwlock_handle);
+}
+
+/// 释放共享（读）锁。
+pub fn rwlock_unlock_shared(rwlock_handle: Int) -> Result<Unit, Error> {
+    return sync::rwlock_unlock_shared(rwlock_handle);
+}
+
+/// 获取独占（写）锁（阻塞）。
+pub fn rwlock_lock_exclusive(rwlock_handle: Int) -> Result<Unit, Error> {
+    return sync::rwlock_lock_exclusive(rwlock_handle);
+}
+
+/// 尝试获取独占（写）锁：成功 true，否则 false。
+pub fn rwlock_try_lock_exclusive(rwlock_handle: Int) -> Result<Bool, Error> {
+    return sync::rwlock_try_lock_exclusive(rwlock_handle);
+}
+
+/// 释放独占（写）锁。
+pub fn rwlock_unlock_exclusive(rwlock_handle: Int) -> Result<Unit, Error> {
+    return sync::rwlock_unlock_exclusive(rwlock_handle);
+}
+
+/// 关闭读写锁并释放控制块（幂等）。
+pub fn rwlock_close(rwlock_handle: Int) -> Unit {
+    sync::rwlock_close(rwlock_handle);
+    return;
+}
+
+// ---- 导出：信号量 ----
+
+/// 创建信号量（0 <= initial <= maximum <= 2147483647，maximum > 0），返回句柄。
+pub fn semaphore_create(initial: Int, maximum: Int) -> Result<Int, Error> {
+    return sync::semaphore_create(initial, maximum);
+}
+
+/// 等待信号量（计数 > 0 时减一并返回，否则阻塞）。
+pub fn semaphore_wait(semaphore_handle: Int) -> Result<Unit, Error> {
+    return sync::semaphore_wait(semaphore_handle);
+}
+
+/// 尝试等待信号量（不阻塞）：成功 true，否则 false。
+pub fn semaphore_try_wait(semaphore_handle: Int) -> Result<Bool, Error> {
+    return sync::semaphore_try_wait(semaphore_handle);
+}
+
+/// 带超时等待信号量：true 获取成功，false 超时。
+pub fn semaphore_wait_timeout(semaphore_handle: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    return sync::semaphore_wait_timeout(semaphore_handle, timeout_ms);
+}
+
+/// 释放信号量（计数加一）。
+pub fn semaphore_post(semaphore_handle: Int) -> Result<Unit, Error> {
+    return sync::semaphore_post(semaphore_handle);
+}
+
+/// 关闭信号量并释放控制块（幂等）。
+pub fn semaphore_close(semaphore_handle: Int) -> Unit {
+    sync::semaphore_close(semaphore_handle);
+    return;
+}
+
+// ---- 导出：事件 ----
+
+/// 创建事件（manual_reset=true 手动重置，false 自动重置），返回句柄。
+pub fn event_create(manual_reset: Bool, initial_state: Bool) -> Result<Int, Error> {
+    return sync::event_create(manual_reset, initial_state);
+}
+
+/// 置事件为已触发。
+pub fn event_set(event_handle: Int) -> Result<Unit, Error> {
+    return sync::event_set(event_handle);
+}
+
+/// 置事件为未触发。
+pub fn event_reset(event_handle: Int) -> Result<Unit, Error> {
+    return sync::event_reset(event_handle);
+}
+
+/// 阻塞等待事件触发。
+pub fn event_wait(event_handle: Int) -> Result<Unit, Error> {
+    return sync::event_wait(event_handle);
+}
+
+/// 带超时等待事件：true 已触发，false 超时。
+pub fn event_wait_timeout(event_handle: Int, timeout_ms: Int) -> Result<Bool, Error> {
+    return sync::event_wait_timeout(event_handle, timeout_ms);
+}
+
+/// 关闭事件并释放控制块（幂等）。
+pub fn event_close(event_handle: Int) -> Unit {
+    sync::event_close(event_handle);
+    return;
+}
+
+// ---- 导出：原子对象 ----
+
+/// 创建原子对象（初始值 initial），返回句柄（以原生互斥锁保护实现，跨平台语义一致）。
+pub fn atomic_create(initial: Int) -> Result<Int, Error> {
+    return sync::atomic_create(initial);
+}
+
+/// 原子读取当前值。
+pub fn atomic_load(atomic_handle: Int) -> Result<Int, Error> {
+    return sync::atomic_load(atomic_handle);
+}
+
+/// 原子写入新值。
+pub fn atomic_store(atomic_handle: Int, value: Int) -> Result<Unit, Error> {
+    return sync::atomic_store(atomic_handle, value);
+}
+
+/// 原子加并返回旧值。
+pub fn atomic_fetch_add(atomic_handle: Int, delta: Int) -> Result<Int, Error> {
+    return sync::atomic_fetch_add(atomic_handle, delta);
+}
+
+/// 原子减并返回旧值。
+pub fn atomic_fetch_sub(atomic_handle: Int, delta: Int) -> Result<Int, Error> {
+    return sync::atomic_fetch_sub(atomic_handle, delta);
+}
+
+/// 原子交换为新值并返回旧值。
+pub fn atomic_exchange(atomic_handle: Int, value: Int) -> Result<Int, Error> {
+    return sync::atomic_exchange(atomic_handle, value);
+}
+
+/// 原子比较并交换：返回旧值（旧值 == expected 表示成功）。
+pub fn atomic_compare_exchange(atomic_handle: Int, expected: Int, desired: Int) -> Result<Int, Error> {
+    return sync::atomic_compare_exchange(atomic_handle, expected, desired);
+}
+
+/// 关闭原子对象并释放控制块（幂等）。
+pub fn atomic_close(atomic_handle: Int) -> Unit {
+    sync::atomic_close(atomic_handle);
+    return;
+}

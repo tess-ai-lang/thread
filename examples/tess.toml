@@ -1,0 +1,9 @@
+[package]
+name = "tess_thread_examples"
+version = "0.1.0"
+
+[build]
+plugin-mode = "static"
+
+[plugins.tess_thread]
+tlb = "libs/tess.thread.0.1.0.tlb"
